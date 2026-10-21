@@ -1,4 +1,14 @@
-# 1OFD Fiscal Docs 1.7.8M
+<h1 align="center">Первый ОФД — фискальные документы</h1>
+
+<p align="center">Поиск, просмотр и выгрузка фискальных документов через Universal API Первого ОФД.<br>Windows · версия 1.7.8M · автор 4geg</p>
+
+<p align="center">
+  <a href="https://github.com/4geg/1ofd-fiscal-docs/releases/latest/download/1OFD_FiscalDocs_1.7.8M.exe"><img src="assets/readme/download-windows.svg" alt="Скачать программу для Windows — EXE, версия 1.7.8M" height="58"></a>
+  &nbsp;
+  <a href="https://github.com/4geg/ofd-ya-fiscal-docs"><img src="assets/readme/ofd-ya.svg" alt="Программа для ОФД-Я — открыть репозиторий" height="58"></a>
+</p>
+
+<p align="center"><a href="https://github.com/4geg/1ofd-fiscal-docs/releases/latest">Все файлы выпуска</a> · <a href="https://github.com/4geg/1ofd-fiscal-docs/releases/latest/download/SHA256SUMS.txt">Контрольная сумма SHA-256</a> · <a href="https://github.com/4geg/ofd-ya-fiscal-docs">Репозиторий программы ОФД-Я</a></p>
 
 Локальное приложение для выгрузки фискальных документов через Universal API Первого ОФД. Автор: **4geg**.
 
