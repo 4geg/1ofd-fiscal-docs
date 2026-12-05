@@ -14,7 +14,15 @@ dist/
 
 # Runtime / secrets
 config.json
+config.tmp
+.env
+.env.*
+!.env.example
 ofd_kkm_cache.json
+last_search.json
+result_history.json
+runtime_settings.json
+results/
 logs/
 
 # OS

@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ==========================================
-echo  Сборка 1OFD Fiscal Docs v1.7.8M
+echo  Сборка 1OFD Fiscal Docs
  echo ==========================================
 
 if not exist ".venv\Scripts\python.exe" (
@@ -17,6 +17,7 @@ call .venv\Scripts\activate.bat
 set "APP_VERSION="
 for /f %%V in ('python -c "from version import VERSION; print(VERSION)"') do set "APP_VERSION=%%V"
 if not defined APP_VERSION goto :error
+echo Версия: %APP_VERSION%
 set "EXE_BASENAME=1OFD_FiscalDocs_%APP_VERSION%"
 
 echo [2/5] Обновляю pip...

@@ -23,6 +23,10 @@ from resource_bundle import ensure_resources
 from version import APP_NAME, APP_DISPLAY_NAME, VERSION, HOST, PORT
 
 LOGGER = logging.getLogger("ofd_app")
+# Browser links and tray HTTP calls both stay on loopback. Do not send the
+# local control token through a system or environment proxy.
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+LOCAL_API_TOKEN: str | None = None
 SERVER: uvicorn.Server | None = None
 SERVER_THREAD: threading.Thread | None = None
 TRAY: pystray.Icon | None = None
@@ -151,12 +155,13 @@ def clear_history(icon=None, item=None) -> None:
         if answer != 6:
             return
         try:
-            if not is_server_ready(instance_id=APP_INSTANCE_ID):
+            if not LOCAL_API_TOKEN or not is_server_ready(instance_id=APP_INSTANCE_ID):
                 raise ValueError("Веб-сервер недоступен. Откройте интерфейс и повторите очистку.")
             request = urllib.request.Request(CURRENT_WEB_URL + "/api/history/clear",
-                data=b'{"confirmed":true}', headers={"Content-Type": "application/json"}, method="POST")
+                data=b'{"confirmed":true}', headers={"Content-Type": "application/json",
+                                                    "X-OFD-Local-Token": LOCAL_API_TOKEN}, method="POST")
             try:
-                with urllib.request.urlopen(request, timeout=30) as response:
+                with LOCAL_HTTP.open(request, timeout=30) as response:
                     data = json.load(response)
             except urllib.error.HTTPError as error:
                 data = json.load(error)
@@ -177,7 +182,7 @@ def _health_url(base_url: str) -> str:
 def is_server_ready(base_url: str | None = None, timeout: float = 0.7, instance_id: str | None = None) -> bool:
     url = _health_url(base_url or CURRENT_WEB_URL)
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        with LOCAL_HTTP.open(url, timeout=timeout) as response:
             payload = json.loads(response.read(8192))
             return response.status == 200 and payload.get("ok") is True and payload.get("app") == APP_NAME and (instance_id is None or payload.get("instance_id") == instance_id)
     except Exception:
@@ -440,6 +445,7 @@ def start_server(port: int, reserved_socket: socket.socket) -> None:
             port=port,
             log_level="warning",
             access_log=False,
+            proxy_headers=False,
             loop="asyncio",
             # В PyInstaller --noconsole sys.stdout/sys.stderr == None.
             # Стандартный log_config Uvicorn пытается вызвать sys.stdout.isatty()
@@ -607,7 +613,7 @@ def _tray_setup(icon: pystray.Icon) -> None:
 
 
 def main() -> None:
-    global TRAY, CURRENT_PORT, CURRENT_WEB_URL, app, APP_INSTANCE_ID
+    global TRAY, CURRENT_PORT, CURRENT_WEB_URL, app, APP_INSTANCE_ID, LOCAL_API_TOKEN
     # Only the owner process writes app.log; a second launch just opens its UI.
     if not acquire_single_instance():
         _open_existing_instance()
@@ -615,8 +621,9 @@ def main() -> None:
     setup_logging()
     ensure_resources(APP_DATA_DIR)
     # Loading last_search.json is reserved for the owner, not each second launch.
-    from ofd_app import APP_INSTANCE_ID as instance_id, app as web_app
+    from ofd_app import APP_INSTANCE_ID as instance_id, LOCAL_API_TOKEN as web_token, app as web_app
     app, APP_INSTANCE_ID = web_app, instance_id
+    LOCAL_API_TOKEN = web_token
     LOGGER.info(
         "==== START %s v%s pid=%s frozen=%s ====",
         APP_DISPLAY_NAME,

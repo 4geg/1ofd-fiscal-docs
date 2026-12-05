@@ -226,6 +226,8 @@ def unprotect_secret(value: str) -> str:
             raise RuntimeError("DPAPI-ключ можно расшифровать только в Windows-профиле, где он был сохранён")
         return _unprotect_windows(value)
     if value.startswith("dev:"):
+        if os.name == "nt":
+            raise RuntimeError("Тестовый ключ без защиты Windows недоступен. Добавь ключ заново.")
         return base64.b64decode(value.removeprefix("dev:")).decode("utf-8")
     raise ValueError("Неизвестный формат сохранённого секрета")
 

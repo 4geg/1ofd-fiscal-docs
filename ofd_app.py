@@ -1,6 +1,10 @@
 import asyncio
+import base64
 import csv
 import gzip
+import hashlib
+import hmac
+import secrets
 import zlib
 from contextlib import closing, contextmanager
 from collections import Counter
@@ -17,8 +21,9 @@ import tempfile
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
@@ -26,15 +31,17 @@ from typing import Any, Literal
 import certifi
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
+from starlette.datastructures import Headers, MutableHeaders
 from urllib.parse import parse_qs
 
 try:
     import ijson.backends.yajl2_c as json_stream
 except ImportError:
     import ijson.backends.python as json_stream
-from ijson.common import ObjectBuilder
+from ijson.common import JSONError, ObjectBuilder
 
 from config_store import APP_DATA_DIR, CACHE_FILE, add_or_select_profile, delete_profile, get_active_profile, get_profile_secret, get_load_profile, get_runtime_settings, list_profiles, select_profile, set_manual_settings, LOAD_PROFILES, MANUAL_SETTING_LABELS, MANUAL_SETTING_RANGES, STORAGE_MODE_NAMES, set_runtime_setting
 from resource_bundle import ensure_resources
@@ -43,6 +50,8 @@ from version import APP_NAME, VERSION
 BASE_URL = "https://universal-api.1-ofd.ru"
 LOGGER = logging.getLogger("ofd_app.api")
 APP_INSTANCE_ID = uuid.uuid4().hex
+LOCAL_API_TOKEN = secrets.token_urlsafe(32)
+LOCAL_API_HEADER = "X-OFD-Local-Token"
 SEARCH_CONCURRENCY_CAP: ContextVar[int] = ContextVar("ofd_concurrency_cap", default=200)
 SEARCH_PROFILE: ContextVar[dict[str, Any] | None] = ContextVar("ofd_load_profile", default=None)
 RESOURCE_DIR = ensure_resources(APP_DATA_DIR)
@@ -64,6 +73,8 @@ def read_json_without_array(stream: Any, prefix_to_skip: str, buffer_size: int =
                 raise ValueError("Ожидался массив документов")
             continue
         if prefix.startswith(prefix_to_skip + "."):
+            if prefix_to_skip == "documents" and prefix == "documents.item" and event not in ("start_map", "end_map", "map_key"):
+                raise ValueError("Ожидался объект фискального документа")
             continue
         builder.event(event, float(value) if isinstance(value, Decimal) else value)
     return builder.value
@@ -320,7 +331,10 @@ class DocumentStore:
                 with closing(copy_from.connect()) as source:
                     # Raw references are immutable and shared; do not duplicate
                     # gigabytes of JSON on a manual retry.
-                    source.backup(self.connection, pages=256)
+                    def check_copy_cancelled(_status: int, _remaining: int, _total: int) -> None:
+                        if self.cancelled.is_set():
+                            raise RuntimeError("Запрос остановлен")
+                    source.backup(self.connection, pages=256, progress=check_copy_cancelled)
             self.connection.execute("PRAGMA journal_mode=DELETE")
             self.connection.execute("PRAGMA synchronous=FULL")
             configure_result_connection(self.connection, self.profile)
@@ -601,8 +615,10 @@ def load_saved_search_state() -> None:
             store.close()
 
 
-def persist_search_state() -> bool:
-    if LAST_RESPONSE is None:
+def persist_search_state(result: dict[str, Any] | None = None) -> bool:
+    if result is None:
+        result = LAST_RESPONSE
+    if result is None:
         return False
     temp = SEARCH_STATE_FILE.with_suffix(".tmp")
     try:
@@ -610,7 +626,7 @@ def persist_search_state() -> bool:
             stream.write('{"version":2,"saved_at":')
             json.dump(datetime.now().isoformat(timespec="seconds"), stream)
             stream.write(',"result":')
-            json.dump(LAST_RESPONSE, stream, ensure_ascii=False, separators=(",", ":"))
+            json.dump(result, stream, ensure_ascii=False, separators=(",", ":"))
             stream.write(',"retry_context":{"failed_tasks":[')
             for index, task in enumerate(LAST_SEARCH.get("failed_tasks") or []):
                 if index:
@@ -775,7 +791,7 @@ def close_search_store() -> None:
                 pass
 
 
-async def finish_storage_work(function: Any, *args: Any, **kwargs: Any) -> Any:
+async def finish_storage_work(function: Any, *args: Any, cancel_event: threading.Event | None = None, **kwargs: Any) -> Any:
     """Cancellation waits for disk work, so clearing cannot race a late write."""
     worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
     cancelled = False
@@ -787,6 +803,12 @@ async def finish_storage_work(function: Any, *args: Any, **kwargs: Any) -> Any:
             if worker.done():
                 raise
             cancelled = True
+            if cancel_event is not None:
+                cancel_event.set()
+        except Exception:
+            if cancelled:
+                raise asyncio.CancelledError from None
+            raise
     if cancelled:
         raise asyncio.CancelledError
     return result
@@ -833,7 +855,63 @@ async def run_bounded_workers(items: list[Any], worker: Any, concurrency: int) -
 
 load_saved_search_state()
 
-app = FastAPI(title="Первый ОФД — фискальные документы", version=VERSION)
+def valid_local_token(value: str) -> bool:
+    return hmac.compare_digest(value.encode("utf-8"), LOCAL_API_TOKEN.encode("ascii"))
+
+
+class LocalWebBoundary:
+    """Keep arbitrary web pages out of the local API; native tray uses the same token."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        host = headers.get("host", "")
+        path = scope["path"]
+        method = scope["method"]
+        api = path.startswith("/api/")
+        if not re.fullmatch(r"(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?", host, re.I):
+            await JSONResponse({"detail": "Открой программу по локальному адресу из трея."}, status_code=400)(scope, receive, send)
+            return
+        if api and path != "/api/health":
+            origin = headers.get("origin")
+            if (origin is not None and origin != f"http://{host.lower()}") or headers.get("sec-fetch-site") not in (None, "same-origin", "none"):
+                await JSONResponse({"detail": "Запрос из другой страницы отклонён."}, status_code=403)(scope, receive, send)
+                return
+            form_export = method == "POST" and path in ("/api/export.csv", "/api/export.json")
+            if not form_export and not valid_local_token(headers.get(LOCAL_API_HEADER, "")):
+                await JSONResponse({"detail": "Обнови вкладку приложения и повтори действие."},
+                                   status_code=403, headers={"Cache-Control": "no-store"})(scope, receive, send)
+                return
+
+        async def send_local(message):
+            if message["type"] == "http.response.start":
+                message = {**message, "headers": list(message.get("headers", []))}
+                output = MutableHeaders(scope=message)
+                output["X-Content-Type-Options"] = "nosniff"
+                # no-referrer can make Chromium send Origin: null on the
+                # same-origin export form; same-origin still hides it off-site.
+                output["Referrer-Policy"] = "same-origin"
+                if api or path == "/":
+                    output["Cache-Control"] = "no-store"
+                if path == "/":
+                    output["X-Frame-Options"] = "DENY"
+            await send(message)
+        await self.app(scope, receive, send_local)
+
+
+app = FastAPI(title="Первый ОФД — фискальные документы", version=VERSION,
+              docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(LocalWebBoundary)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
+    # FastAPI's default validation response includes the submitted input.
+    return JSONResponse({"detail": "Проверь параметры запроса и повтори действие."}, status_code=422)
 
 async def migrate_saved_store_background() -> None:
     global LAST_RESPONSE, ACTIVE_SEARCH_TASK, LEGACY_STORE_TO_MIGRATE
@@ -1190,6 +1268,20 @@ def export_raw_document(record: tuple, legacy: bool) -> dict[str, Any]:
 EXPORT_COLUMNS = [("Дата и время ФД", "date"), ("Тип документа", "type"), ("Внутреннее имя в ОФД", "kkm_internal_name"), ("Место установки", "retail_place"), ("РНМ", "kkm_reg_id"), ("ЗН ККТ", "kkm_factory_number"), ("ЗН ФН", "fs_number"), ("ФД", "fd"), ("ФПД", "fpd"), ("Смена", "shift"), ("Сумма чека", "amount"), ("Статус ФЛК ФНС", "fns_flc_status"), ("Код ФНС", "fns_status"), ("Описание ФНС", "fns_description"), ("Поступление в ОФД", "inserted_at"), ("Адрес", "address")]
 
 
+CSV_SIGNED_NUMBER = re.compile(r"[+-][0-9]+(?:[.,][0-9]+)?")
+
+
+def csv_cell(value: Any) -> Any:
+    """Make formula-like external text explicit on spreadsheet import."""
+    if isinstance(value, str):
+        trimmed = value.lstrip()
+        if (value.startswith(("\t", "\r", "\n")) or
+                (trimmed.startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+                 and not CSV_SIGNED_NUMBER.fullmatch(trimmed))):
+            return "'" + value
+    return value
+
+
 def stream_export(request: LocalFilterRequest, format_name: str):
     with closing(local_connection(request)) as connection:
         order = "ASC" if request.sort_dir == "asc" else "DESC"
@@ -1212,14 +1304,15 @@ def stream_export(request: LocalFilterRequest, format_name: str):
                                     if any(not key.isdigit() and key not in RECEIPT_FIELD_LABELS for key in path)}, ensure_ascii=False)
             buffer = io.StringIO(newline="")
             writer = csv.writer(buffer, delimiter=";", quoting=csv.QUOTE_ALL, lineterminator="\r\n")
-            writer.writerow([label for label, key in EXPORT_COLUMNS] + labels + ["Служебные имена полей API"])
+            writer.writerow(csv_cell(value) for value in [label for label, key in EXPORT_COLUMNS] + labels + ["Служебные имена полей API"])
             yield "\ufeff" + buffer.getvalue()
             records = connection.execute(f"SELECT {columns} FROM documents WHERE matches(compact) ORDER BY {sort_expression} {order},rid")
             for record in records:
                 row = json.loads(record[0])
                 values = {path: value for path, label, value in receipt_fields(export_raw_document(record, legacy))}
                 buffer.seek(0); buffer.truncate(0)
-                writer.writerow([row.get(key) if row.get(key) is not None else "" for label, key in EXPORT_COLUMNS] + [values.get(path, "") for path in fields] + [api_names if api_names != "{}" else ""])
+                cells = [row.get(key) if row.get(key) is not None else "" for label, key in EXPORT_COLUMNS] + [values.get(path, "") for path in fields] + [api_names if api_names != "{}" else ""]
+                writer.writerow(map(csv_cell, cells))
                 yield buffer.getvalue()
         else:
             yield "["
@@ -1255,8 +1348,17 @@ def contains(value: Any, needle: str) -> bool:
 
 
 def safe_error_text(error: Exception) -> str:
-    text = f"{type(error).__name__}: {error}"
-    return text[:800]
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"Первый ОФД вернул HTTP {error.response.status_code}"
+    if isinstance(error, httpx.TimeoutException):
+        return "Первый ОФД не ответил вовремя"
+    if isinstance(error, (httpx.NetworkError, httpx.RemoteProtocolError)):
+        return "Связь с Первым ОФД прервалась"
+    if isinstance(error, (ValueError, JSONError)):
+        return "Получен некорректный ответ или реквизит"
+    if isinstance(error, (OSError, sqlite3.Error)):
+        return "Не удалось записать или прочитать данные на диске"
+    return f"Не удалось выполнить операцию ({type(error).__name__})"
 
 
 ACTIVE_HTTP_REQUESTS = 0
@@ -1310,12 +1412,29 @@ def create_http_client(*, limits: httpx.Limits, timeout: httpx.Timeout, http2: b
     )
 
 
+def retry_delay(response: httpx.Response, attempt: int) -> float:
+    value = response.headers.get("Retry-After", "")
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            delay = (parsedate_to_datetime(value).astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            delay = math.nan
+    if not math.isfinite(delay) or delay < 0:
+        return attempt * 0.9 + random.uniform(0.05, 0.35)
+    # Keep cancellation responsive and avoid unbounded delays from a header.
+    # A long Retry-After can still end up as an explicitly failed task.
+    return min(delay, 30.0) + random.uniform(0.05, 0.3)
+
+
 async def request_json(
     client: httpx.AsyncClient,
     method: str,
     url: str,
     *,
     retries: int = 3,
+    empty_field: str | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """HTTP-запрос с повторами на временных сетевых/серверных ошибках."""
@@ -1327,17 +1446,14 @@ async def request_json(
 
             if response.status_code in (429, 500, 502, 503, 504):
                 if attempt < retries:
-                    retry_after = response.headers.get("Retry-After", "")
-                    try:
-                        delay = float(retry_after)
-                    except ValueError:
-                        delay = attempt * 0.9 + random.uniform(0.05, 0.35)
-                    await asyncio.sleep(min(delay, 8.0))
+                    await asyncio.sleep(retry_delay(response, attempt))
                     continue
 
             response.raise_for_status()
 
-            if response.status_code == 204 or not response.content.strip():
+            if response.status_code == 204:
+                return {empty_field: []} if empty_field else {}
+            if not response.content.strip() and empty_field is None:
                 return {}
 
             try:
@@ -1387,14 +1503,21 @@ async def authenticate_api_key(client: httpx.AsyncClient, api_key: str) -> str:
     return token
 
 
-async def get_token(client: httpx.AsyncClient, *, force: bool = False) -> str:
-    # Поддержка подтвердила срок токена 2 часа. Обновляем через 110 минут.
-    profile = get_active_profile()
+def active_profile_for_search() -> dict[str, Any]:
+    try:
+        profile = get_active_profile()
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        raise ValueError("Не удалось прочитать сохранённый ключ. Добавь его заново.") from error
     if not profile:
         raise ValueError("API-ключ не выбран. Добавь или выбери ключ в интерфейсе.")
 
+    return profile
+
+
+async def get_token(client: httpx.AsyncClient, profile: dict[str, Any]) -> str:
+    # Поддержка подтвердила срок токена 2 часа. Обновляем через 110 минут.
     profile_id = str(profile["id"])
-    now = time.time()
+    now = time.monotonic()
     for key in list(TOKEN_CACHE):
         if now - float(TOKEN_CACHE[key].get("created_at", 0)) >= 110 * 60:
             TOKEN_CACHE.pop(key, None)
@@ -1405,12 +1528,12 @@ async def get_token(client: httpx.AsyncClient, *, force: bool = False) -> str:
     cached = cache.get("token")
     created_at = float(cache.get("created_at", 0))
 
-    if not force and cached and time.time() - created_at < 110 * 60:
+    if cached and now - created_at < 110 * 60:
         return str(cached)
 
     token = await authenticate_api_key(client, str(profile["api_key"]))
     cache["token"] = token
-    cache["created_at"] = time.time()
+    cache["created_at"] = time.monotonic()
     return token
 
 
@@ -1425,7 +1548,10 @@ async def get_organisations(
         params={"page": 1, "pageSize": 100},
         retries=3,
     )
-    return data.get("page", []) or []
+    page = data.get("page") if isinstance(data, dict) else None
+    if not isinstance(page, list) or any(not isinstance(org, dict) or not org.get("organisationKey") for org in page):
+        raise ValueError("Первый ОФД вернул некорректный список организаций")
+    return page
 
 
 async def get_retail_places(
@@ -1438,9 +1564,15 @@ async def get_retail_places(
         "GET",
         f"{BASE_URL}/api/rent/v2/organisations/{organisation_key}/retailPlaces",
         headers=api_headers(token),
+        empty_field="retailPlaces",
         retries=3,
     )
-    return data.get("retailPlaces", []) or []
+    items = data.get("retailPlaces") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("Первый ОФД вернул ответ без списка торговых точек")
+    if any(not isinstance(place, dict) for place in items):
+        raise ValueError("Первый ОФД вернул некорректный список торговых точек")
+    return items
 
 
 async def get_kkms_by_retail_place(
@@ -1457,12 +1589,16 @@ async def get_kkms_by_retail_place(
         f"{BASE_URL}/api/rent/v2/organisations/{organisation_key}/kkms",
         headers=api_headers(token),
         params={"retailPlaceId": retail_place_id},
+        empty_field="kkms",
         retries=retries,
     )
-    return data.get("kkms", []) or []
+    items = data.get("kkms") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("Первый ОФД вернул ответ без списка касс")
+    return items
 
 
-def load_cache(organisation_key: str) -> tuple[list[dict[str, Any]] | None, float | None]:
+def load_cache(organisation_key: str, profile_id: str) -> tuple[list[dict[str, Any]] | None, float | None]:
     if not CACHE_FILE.exists():
         return None, None
 
@@ -1473,7 +1609,7 @@ def load_cache(organisation_key: str) -> tuple[list[dict[str, Any]] | None, floa
         # Старые/неполные кэши намеренно не используем.
         if data.get("complete") is not True:
             return None, None
-        if data.get("organisationKey") != organisation_key:
+        if data.get("organisationKey") != organisation_key or data.get("profileId") != profile_id:
             return None, None
 
         saved_at = float(data.get("savedAt", 0))
@@ -1492,6 +1628,7 @@ def load_cache(organisation_key: str) -> tuple[list[dict[str, Any]] | None, floa
 
 def save_cache(
     organisation_key: str,
+    profile_id: str,
     kkms: list[dict[str, Any]],
     retail_place_count: int,
 ) -> None:
@@ -1499,6 +1636,7 @@ def save_cache(
     with temp.open("w", encoding="utf-8") as stream:
         json.dump({
                 "organisationKey": organisation_key,
+            "profileId": profile_id,
                 "savedAt": time.time(),
                 "complete": True,
                 "retailPlaceCount": retail_place_count,
@@ -1536,12 +1674,10 @@ async def fetch_retail_place_batch(
 
     async def worker(place: dict[str, Any]) -> None:
         nonlocal completed
-        retail_place_id = place.get("retailPlaceId")
-        if retail_place_id is None:
-            completed += 1
-            return
-
         try:
+            retail_place_id = place.get("retailPlaceId")
+            if retail_place_id is None:
+                raise ValueError("У торговой точки нет идентификатора")
             async with semaphore:
                 place_kkms = await get_kkms_by_retail_place(
                     client,
@@ -1551,10 +1687,10 @@ async def fetch_retail_place_batch(
                     retries=retries,
                 )
 
+            if any(not isinstance(kkm, dict) or not kkm.get("kkmRegId") for kkm in place_kkms):
+                raise ValueError("В ответе есть ККТ без регистрационного номера")
             for kkm in place_kkms:
-                reg_id = kkm.get("kkmRegId")
-                if not reg_id:
-                    continue
+                reg_id = kkm["kkmRegId"]
 
                 # Сохраняем данные торговой точки отдельно, чтобы не смешивать
                 # их с внутренним именем ККТ.
@@ -1965,27 +2101,26 @@ async def get_documents(
         budget = store.memory_budget if store is not None else IntermediateMemory(profile["intermediate_memory_mb"])
         stream = IntermediateBuffer(profile, budget)
         try:
+            delay = None
             async with client.stream("GET", url, headers=headers, params=params) as response:
                 if response.status_code in (429, 500, 502, 503, 504) and attempt < retries:
-                    try:
-                        delay = float(response.headers.get("Retry-After", ""))
-                    except ValueError:
-                        delay = attempt * 0.9 + random.uniform(0.05, 0.35)
-                    stream.close()
-                    await asyncio.sleep(min(delay, 8.0))
-                    continue
-                response.raise_for_status()
-                if response.status_code == 204:
-                    stream.write(b"{}")
+                    delay = retry_delay(response, attempt)
+                elif response.status_code == 204:
+                    stream.write(b'{"documents":[]}')
                 else:
+                    response.raise_for_status()
                     async for chunk in response.aiter_bytes(chunk_size=chunk_size):
                         stream.write(chunk)
-            if stream.tell() == 0:
-                stream.write(b"{}")
+            if delay is not None:
+                stream.close()
+                await asyncio.sleep(delay)
+                continue
             data = DocumentStream(stream, chunk_size)
-            await asyncio.to_thread(data.metadata)
+            metadata = await finish_storage_work(data.metadata)
+            if not isinstance(metadata, dict) or not isinstance(metadata.get("documents"), list):
+                raise ValueError("Первый ОФД вернул ответ без списка документов")
             return data
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, ValueError):
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, ValueError, JSONError):
             stream.close()
             if attempt >= retries:
                 raise
@@ -2279,7 +2414,6 @@ async def execute_task_batch(
     stage: str,
 ) -> tuple[DiskRows, list[dict[str, Any]], int]:
     concurrency = effective_concurrency(concurrency)
-    semaphore = asyncio.Semaphore(max(1, concurrency))
     store = SEARCH_STORE.get()
     if store is None:
         raise RuntimeError("Не открыт дисковый индекс результата")
@@ -2306,20 +2440,19 @@ async def execute_task_batch(
         kkm = candidate["kkm"]
 
         try:
-            async with semaphore:
-                data = await get_documents(
-                    client,
-                    token,
-                    organisation_key,
-                    str(kkm.get("kkmRegId")),
-                    str(candidate.get("fs_number")),
-                    str(task["date_from"]),
-                    str(task["date_to"]),
-                    task.get("transaction_types"),
-                    irkkt_statuses=task.get("irkkt_statuses") or [],
-                    shift_num=str(task.get("shift_num") or ""),
-                    retries=retries,
-                )
+            data = await get_documents(
+                client,
+                token,
+                organisation_key,
+                str(kkm.get("kkmRegId")),
+                str(candidate.get("fs_number")),
+                str(task["date_from"]),
+                str(task["date_to"]),
+                task.get("transaction_types"),
+                irkkt_statuses=task.get("irkkt_statuses") or [],
+                shift_num=str(task.get("shift_num") or ""),
+                retries=retries,
+            )
 
             def save_documents() -> None:
                 try:
@@ -2333,10 +2466,9 @@ async def execute_task_batch(
                             row = normalize_result(document, metadata, candidate)
                             if query_request is None or matches_query_chips(kkm, query_request, fs_number=str(row.get("fs_number") or ""), row=row):
                                 store.add(row)
-                    store.flush()
                 finally:
                     data.close()
-            await asyncio.to_thread(save_documents)
+            await finish_storage_work(save_documents, cancel_event=store.cancelled)
 
             succeeded += 1
         except Exception as error:
@@ -2551,7 +2683,7 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
     # Never allocate hundreds of idle sockets for a reduced tray limit.
     connection_budget = max(effective_concurrency(request.concurrency), effective_concurrency(KKT_CONCURRENCY))
     max_connections = connection_budget
-    max_keepalive = min(connection_budget, 32)
+    max_keepalive = connection_budget
     limits = httpx.Limits(
         max_connections=max_connections,
         max_keepalive_connections=max_keepalive,
@@ -2559,11 +2691,10 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
     )
     timeout = httpx.Timeout(connect=15, read=70, write=30, pool=60)
 
-    store = DocumentStore()
-    SEARCH_STORE.set(store)
+    api_profile = active_profile_for_search()
     async with create_http_client(limits=limits, timeout=timeout, http2=False) as client:
         set_state(stage="Авторизация", done=0, total=1, found=0, errors=0)
-        token = await get_token(client)
+        token = await get_token(client, api_profile)
 
         set_state(stage="Организация", done=0, total=1, found=0, errors=0)
         organisations = await get_organisations(client, token)
@@ -2582,7 +2713,7 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
         catalog_failed_places: list[dict[str, Any]] = []
 
         if not request.refresh_kkt:
-            kkms, cache_age = load_cache(organisation_key)
+            kkms, cache_age = await asyncio.to_thread(load_cache, organisation_key, api_profile["id"])
             used_cache = kkms is not None
 
         if kkms is None:
@@ -2595,8 +2726,12 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
             # Неполный каталог не кэшируем: иначе следующий запуск мог бы
             # выглядеть успешным, но молча не содержать часть ККТ.
             if not catalog_failed_places:
-                save_cache(organisation_key, kkms, len(retail_places))
-                cache_age = 0.0
+                try:
+                    await finish_storage_work(save_cache, organisation_key, api_profile["id"], kkms, len(retail_places))
+                except OSError:
+                    LOGGER.warning("Не удалось обновить кэш ККТ; поиск продолжен по полученному каталогу")
+                else:
+                    cache_age = 0.0
             else:
                 cache_age = None
 
@@ -2642,6 +2777,8 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
                 task["query_request"] = query_request
 
         planned_queries = len(tasks)
+        store = DocumentStore()
+        SEARCH_STORE.set(store)
         rows = store.rows()
         failed_tasks: list[dict[str, Any]] = []
         successful_queries = 0
@@ -2704,6 +2841,7 @@ async def perform_search(request: SearchRequest) -> dict[str, Any]:
     LAST_SEARCH["rows"] = rows
     LAST_SEARCH["failed_tasks"] = failed_tasks
     LAST_SEARCH["meta"] = {
+        "profile_id": api_profile["id"],
         "organisation_key": organisation_key,
         "organisation_name": organisation_name,
         "request": request.model_dump(),
@@ -2753,6 +2891,9 @@ async def retry_last_failed() -> dict[str, Any]:
         raise ValueError("Неудачных запросов для повторения нет")
 
     organisation_key = str(meta["organisation_key"])
+    api_profile = active_profile_for_search()
+    if meta.get("profile_id") and meta["profile_id"] != api_profile["id"]:
+        raise ValueError("Выбери API-ключ исходного запроса и повтори добор.")
     started = time.perf_counter()
 
     limits = httpx.Limits(
@@ -2762,21 +2903,25 @@ async def retry_last_failed() -> dict[str, Any]:
     )
     timeout = httpx.Timeout(connect=20, read=90, write=30, pool=45)
 
-    copied: list[DocumentStore] = []
-    def copy_store() -> DocumentStore:
-        copied.append(DocumentStore(copy_from=LAST_SEARCH["rows"]))
-        return copied[0]
-    try:
-        store = await finish_storage_work(copy_store)
-    except asyncio.CancelledError:
-        if copied:
-            copied[0].cancelled.set()
-            await finish_storage_work(copied[0].close)
-            remove_unpublished_store(copied[0])
-        raise
-    SEARCH_STORE.set(store)
     async with create_http_client(limits=limits, timeout=timeout) as client:
-        token = await get_token(client)
+        token = await get_token(client, api_profile)
+        if not meta.get("profile_id"):
+            organisations = await get_organisations(client, token)
+            if not any(str(org.get("organisationKey")) == organisation_key for org in organisations):
+                raise ValueError("Текущий API-ключ не даёт доступ к организации исходного запроса.")
+        copied: list[DocumentStore] = []
+        copy_cancelled = threading.Event()
+        def copy_store() -> DocumentStore:
+            copied.append(DocumentStore(copy_from=LAST_SEARCH["rows"], cancelled=copy_cancelled))
+            return copied[0]
+        try:
+            store = await finish_storage_work(copy_store, cancel_event=copy_cancelled)
+        except asyncio.CancelledError:
+            if copied:
+                await finish_storage_work(copied[0].close)
+                remove_unpublished_store(copied[0])
+            raise
+        SEARCH_STORE.set(store)
         rows, still_failed, succeeded = await execute_task_batch(
             client,
             token,
@@ -2791,11 +2936,12 @@ async def retry_last_failed() -> dict[str, Any]:
     combined_rows = rows
     combined_rows.sort(key=lambda item: str(item.get("date_sort") or ""), reverse=True)
 
-    base = meta["payload_base"]
+    base = dict(meta["payload_base"])
     successful_queries = int(base["successful_queries"]) + succeeded
     base["successful_queries"] = successful_queries
     LAST_SEARCH["rows"] = combined_rows
     LAST_SEARCH["failed_tasks"] = still_failed
+    LAST_SEARCH["meta"] = {**meta, "profile_id": api_profile["id"], "payload_base": base}
 
     elapsed = float(base.get("initial_elapsed", 0)) + (time.perf_counter() - started)
 
@@ -2922,7 +3068,7 @@ async def refresh_update_cache() -> None:
         tag = str(release.get("tag_name") or "")
         if not release.get("draft") and not release.get("prerelease") and semantic_version(tag):
             updated.update(latest_version=tag, checked_at=time.time())
-    except (httpx.HTTPError, ValueError, TypeError):
+    except (httpx.HTTPError, ValueError, TypeError, ImportError):
         # A network failure never becomes a red error badge or an alert.
         pass
     UPDATE_CACHE = updated
@@ -2993,7 +3139,10 @@ async def export_result(format_name: Literal["csv", "json"], request: Request) -
             raise HTTPException(status_code=400, detail="Слишком большой набор фильтров")
         body.extend(chunk)
     try:
-        filters = parse_qs(body.decode("utf-8"))["filters"][0]
+        fields = parse_qs(body.decode("utf-8"), max_num_fields=4)
+        if not valid_local_token(fields.get("local_token", [""])[0]):
+            raise HTTPException(status_code=403, detail="Обнови вкладку приложения и повтори выгрузку.")
+        filters = fields["filters"][0]
         query = LocalFilterRequest.model_validate_json(filters)
         # Validate before the download headers are sent.
         with closing(local_connection(query)):
@@ -3046,7 +3195,7 @@ async def api_keys_add(request: ApiKeyAddRequest) -> dict[str, Any]:
             detail="Не удалось подключиться к Universal API 1-ОФД. Проверь интернет и повтори попытку.",
         ) from error
     except Exception as error:
-        LOGGER.exception("Неожиданная ошибка проверки API-ключа")
+        LOGGER.warning("Ошибка проверки API-ключа: %s", safe_error_text(error))
         raise HTTPException(
             status_code=400,
             detail="Не удалось проверить API-ключ. Подробности записаны в журнал приложения.",
@@ -3072,7 +3221,9 @@ async def api_keys_reveal(profile_id: str) -> dict[str, str]:
     try:
         api_key = get_profile_secret(profile_id)
     except ValueError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
+        raise HTTPException(status_code=404, detail="Сохранённый ключ не найден или недоступен.") from error
+    except (OSError, RuntimeError) as error:
+        raise HTTPException(status_code=409, detail="Не удалось прочитать сохранённый ключ. Добавь его заново.") from error
     # Endpoint доступен только локальному UI приложения. Значение не логировать.
     return {"api_key": api_key}
 
@@ -3085,8 +3236,8 @@ async def api_keys_delete(profile_id: str) -> dict[str, Any]:
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index() -> str:
-    return HTML
+async def index() -> HTMLResponse:
+    return LOCAL_PAGE
 
 
 @app.get("/api/status")
@@ -3163,7 +3314,7 @@ async def history_clear(request: HistoryClearRequest) -> dict[str, Any]:
             try:
                 info = await finish_storage_work(clear_all_search_results)
             except (OSError, ValueError, sqlite3.Error) as error:
-                raise HTTPException(status_code=409, detail=f"Не удалось полностью очистить историю: {error}") from error
+                raise HTTPException(status_code=409, detail="Не удалось полностью очистить историю. Проверь папку данных или журнал.") from error
     finally:
         HISTORY_CLEARING = False
     info["clearing"] = False
@@ -3185,6 +3336,19 @@ async def session() -> dict[str, Any]:
     }
 
 
+def publish_search_result(payload: dict[str, Any], old_context: dict[str, Any]) -> None:
+    global LAST_RESPONSE
+    previous_store_id = (LAST_RESPONSE or {}).get("store_id")
+    if not persist_search_state(payload):
+        LAST_SEARCH.update(old_context)
+        raise ValueError("Не удалось сохранить новый результат. Предыдущий результат сохранён. Проверь свободное место и права на папку данных.")
+    LAST_RESPONSE = payload
+    try:
+        cleanup_result_stores(previous_store_id, publish_current=True)
+    except (OSError, ValueError, sqlite3.Error):
+        LOGGER.warning("Результат сохранён; очистка истории отложена")
+
+
 async def _run_search_background(request: SearchRequest) -> None:
     global ACTIVE_SEARCH_TASK, ACTIVE_REQUEST, LAST_RESPONSE
     try:
@@ -3201,11 +3365,13 @@ async def _run_search_background(request: SearchRequest) -> None:
                 error="",
             )
             try:
-                previous_store_id = (LAST_RESPONSE or {}).get("store_id")
-                payload = await perform_search(request)
-                LAST_RESPONSE = payload
-                if await finish_storage_work(persist_search_state):
-                    await finish_storage_work(cleanup_result_stores, previous_store_id, publish_current=True)
+                old_context = dict(LAST_SEARCH)
+                try:
+                    payload = await perform_search(request)
+                except BaseException:
+                    LAST_SEARCH.update(old_context)
+                    raise
+                await finish_storage_work(publish_search_result, payload, old_context)
             except asyncio.CancelledError:
                 set_state(
                     stage="Остановлено",
@@ -3216,14 +3382,13 @@ async def _run_search_background(request: SearchRequest) -> None:
             except ValueError as error:
                 set_state(stage="Ошибка", message=str(error), error=str(error))
             except httpx.HTTPStatusError as error:
-                detail = error.response.text[:1000] if error.response is not None else str(error)
-                message = f"Ошибка Первого ОФД: {detail}"
+                message = safe_error_text(error)
                 set_state(stage="Ошибка", message=message, error=message)
-                LOGGER.exception("Ошибка HTTP при поиске документов")
+                LOGGER.warning("Ошибка поиска: %s", message)
             except Exception as error:
                 message = safe_error_text(error)
                 set_state(stage="Ошибка", message=message, error=message)
-                LOGGER.exception("Ошибка фонового поиска документов")
+                LOGGER.warning("Ошибка фонового поиска: %s", message)
             finally:
                 try:
                     await finish_storage_work(close_search_store)
@@ -3289,11 +3454,13 @@ async def _run_retry_background() -> None:
                 error="",
             )
             try:
-                previous_store_id = (LAST_RESPONSE or {}).get("store_id")
-                payload = await retry_last_failed()
-                LAST_RESPONSE = payload
-                if await finish_storage_work(persist_search_state):
-                    await finish_storage_work(cleanup_result_stores, previous_store_id, publish_current=True)
+                old_context = dict(LAST_SEARCH)
+                try:
+                    payload = await retry_last_failed()
+                except BaseException:
+                    LAST_SEARCH.update(old_context)
+                    raise
+                await finish_storage_work(publish_search_result, payload, old_context)
             except asyncio.CancelledError:
                 set_state(
                     stage="Остановлено",
@@ -3306,7 +3473,7 @@ async def _run_retry_background() -> None:
             except Exception as error:
                 message = safe_error_text(error)
                 set_state(stage="Ошибка", message=message, error=message)
-                LOGGER.exception("Ошибка фонового повтора запросов")
+                LOGGER.warning("Ошибка фонового повтора: %s", message)
             finally:
                 try:
                     await finish_storage_work(close_search_store)
@@ -3356,9 +3523,12 @@ HTML = r"""
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Первый ОФД — фискальные документы · 1.7.8</title>
+<meta name="description" content="Поиск, проверка и выгрузка фискальных документов Первого ОФД.">
+<title>Первый ОФД: фискальные документы, версия __APP_VERSION__</title>
 <link rel="icon" href="/favicon.ico">
 <style>
+/* Hallmark · checked: 2026-12-05 · genre: modern-minimal · shape: app screen
+ * built: the project · redesign: polish · v2.0.0 */
 #loadManualFields{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:16px;margin-top:18px}
 #loadSettingsModal .field label{display:block;margin-bottom:8px}
 #loadSettingsModal input{width:100%;box-sizing:border-box}
@@ -3382,27 +3552,70 @@ HTML = r"""
   --surface-2:#deebf5;
   --surface-3:#d1e4f2;
   --text:#16324a;
-  --muted:#6e8598;
+  --muted:#425d72;
   --blue-deep:#03045e;
-  --blue:#0077b6;
+  --blue:#006ca8;
   --blue-2:#00b4d8;
   --blue-soft:#90e0ef;
   --blue-pale:#caf0f8;
-  --green:#2a8b63;
+  --green:#20684c;
   --green-soft:#e9f7f0;
-  --amber:#9f6b09;
+  --amber:#795000;
   --amber-soft:#fff5df;
-  --red:#ba5454;
+  --red:#9f323a;
   --red-soft:#fff1f1;
-  --shadow:0 12px 30px rgba(22,50,74,.09);
-  --shadow-soft:0 8px 22px rgba(22,50,74,.07);
+  --shadow:0 8px 24px rgba(22,50,74,.055);
+  --shadow-soft:0 3px 10px rgba(22,50,74,.045);
   --radius-xl:44px;
   --radius-lg:30px;
   --radius-md:24px;
   --radius-sm:18px;
+  --tint-22-50-74-p05:rgba(22,50,74,.05);
+  --tint-0-119-182-p12:rgba(0,119,182,.12);
+  --ink-ffe4e4:#ffe4e4;
+  --tint-0-119-182-p08:rgba(0,119,182,.08);
+  --tint-3-4-94-p08:rgba(3,4,94,.08);
+  --tint-0-119-182-p18:rgba(0,119,182,.18);
+  --tint-0-119-182-p45:rgba(0,119,182,.45);
+  --ink-f7fbff:#f7fbff;
+  --tint-22-50-74-p24:rgba(22,50,74,.24);
+  --tint-237-245-251-p78:rgba(237,245,251,.78);
+  --tint-255-255-255-p5:rgba(255,255,255,.5);
+  --tint-255-255-255-p72:rgba(255,255,255,.72);
+  --tint-0-119-182-p2:rgba(0,119,182,.2);
+  --ink-53606c:#53606c;
+  --ink-f5fafc:#f5fafc;
+  --ink-edf6fb:#edf6fb;
+  --ink-476179:#476179;
+  --tint-71-97-121-p10:rgba(71,97,121,.10);
+  --tint-22-50-74-p04:rgba(22,50,74,.04);
+  --ink-f7fbfd:#f7fbfd;
+  --ink-edf7fd:#edf7fd;
+  --ink-dfedf7:#dfedf7;
+  --ink-d4e7f4:#d4e7f4;
+  --ink-eef3f6:#eef3f6;
+  --tint-12-19-29-p36:rgba(12,19,29,.36);
+  --tint-22-57-85-p22:rgba(22,57,85,.22);
+  --ink-c6d9e6:#c6d9e6;
+  --ink-a9c7da:#a9c7da;
+  --ink-eef8fe:#eef8fe;
+  --ink-e5f3fb:#e5f3fb;
+  --tint-255-255-255-p75:rgba(255,255,255,.75);
+  --tint-255-255-255-p76:rgba(255,255,255,.76);
+  --tint-30-95-140-p09:rgba(30,95,140,.09);
+  --tint-255-255-255-p66:rgba(255,255,255,.66);
+  --ink-112031:#112031;
+  --ink-d8e2ec:#d8e2ec;
+  --ink-243242:#243242;
+  --ink-c3cdd5:#c3cdd5;
+  --ink-556675:#556675;
+  --ink-526271:#526271;
+  --ink-10283d:#10283d;
+  --tint-0-0-0-p18:rgba(0,0,0,.18);
 }
 *{box-sizing:border-box}
-html,body{min-height:100%}
+html,body{min-height:100%;overflow-x:clip}
+[hidden]{display:none!important}
 body{
   margin:0;
   font-family:var(--font-ui);
@@ -3413,16 +3626,15 @@ body{
 }
 .topbar{
   height:62px;
-  background:rgba(248,251,253,.92);
-  backdrop-filter:blur(8px);
+  background:var(--panel);
   display:flex;
   align-items:center;
   padding:0 26px;
   gap:18px;
   position:sticky;
-  top:0;
+  inset-block-start:0;
   z-index:30;
-  box-shadow:0 3px 16px rgba(22,50,74,.05);
+  box-shadow:0 3px 16px var(--tint-22-50-74-p05);
 }
 .brand{font-size:18px;font-weight:600;letter-spacing:.2px}
 .brand span{color:var(--blue)}
@@ -3436,7 +3648,7 @@ body{
 .panel{
   margin-bottom:16px;
   overflow:visible;
-  background:linear-gradient(180deg,var(--card) 0%, var(--panel) 100%);
+  background:var(--card);
   border-radius:48px;
 }
 .results,.statusbar,.completeness,.modal-box{border-radius:40px}
@@ -3493,10 +3705,10 @@ body{
   background-position:right 16px center;
   background-size:14px 14px;
 }
-.input::placeholder{color:#8ea3b4}
+.input::placeholder{color:var(--muted)}
 .input:focus,.select:focus,.tokenbox:focus-within{
   background-color:var(--surface-2);
-  box-shadow:0 0 0 3px rgba(0,119,182,.12), var(--shadow-soft);
+  box-shadow:0 0 0 3px var(--tint-0-119-182-p12), var(--shadow-soft);
 }
 .date-row{display:grid;grid-template-columns:1fr 104px;gap:8px}
 .btn{
@@ -3511,14 +3723,14 @@ body{
 }
 .btn:hover{filter:brightness(.985);transform:translateY(-1px)}
 .btn:active{transform:translateY(0)}
-.btn.primary{background:var(--blue);color:#fff}
+.btn.primary{background:var(--blue);color:var(--card)}
 .btn.warn{background:var(--amber-soft);color:var(--amber)}
 .btn.stop-search{background:var(--red-soft);color:var(--red);min-width:88px;box-shadow:none}
-.btn.stop-search:hover{background:#ffe4e4}
+.btn.stop-search:hover{background:var(--ink-ffe4e4)}
 .btn.icon{width:72px;padding:0;font-size:20px;background:var(--surface-2);color:var(--blue-deep)}
 .btn.mini{height:36px;padding:0 14px;font-size:12px;font-weight:600;background:var(--surface-2)}
 .btn:disabled{opacity:.58;cursor:not-allowed;transform:none}
-.gear.open{background:var(--blue);color:#fff}
+.gear.open{background:var(--blue);color:var(--card)}
 .tokenbox{
   min-height:50px;
   background:var(--surface);
@@ -3539,12 +3751,12 @@ body{
   padding:6px 7px 6px 12px;
   font-size:12px;
   max-width:220px;
-  box-shadow:0 4px 12px rgba(0,119,182,.08);
+  box-shadow:0 4px 12px var(--tint-0-119-182-p08);
 }
 .token span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .token button{
   border:0;
-  background:rgba(3,4,94,.08);
+  background:var(--tint-3-4-94-p08);
   color:var(--blue-deep);
   width:22px;
   height:22px;
@@ -3567,24 +3779,24 @@ body{
 .token-entry{display:grid;grid-template-columns:minmax(0,1fr);align-items:center;flex:1;min-width:0}
 .token-entry>.token-input,.token-entry>.token-hint{grid-area:1/1}
 .token-entry>.token-input::placeholder{color:transparent}
-.token-hint{padding:5px 2px;color:#72889a;font-size:14px;line-height:1.45;white-space:normal;overflow-wrap:anywhere;pointer-events:none}
+.token-hint{padding:5px 2px;color:var(--muted);font-size:14px;line-height:1.45;white-space:normal;overflow-wrap:anywhere;pointer-events:none}
 .token-input:not(:placeholder-shown)+.token-hint{visibility:hidden}
 .token-add{
   height:38px;
   min-width:38px;
   border:0;
   background:var(--blue);
-  color:#fff;
+  color:var(--card);
   cursor:pointer;
   font-size:18px;
   border-radius:999px;
-  box-shadow:0 6px 14px rgba(0,119,182,.18);
+  box-shadow:0 6px 14px var(--tint-0-119-182-p18);
 }
 .inline-help{
   position:relative;
   z-index:12;
-  border:2px solid rgba(0,119,182,.45);
-  background:#fff;
+  border:2px solid var(--tint-0-119-182-p45);
+  background:var(--card);
   color:var(--blue);
   width:28px;
   height:28px;
@@ -3596,24 +3808,24 @@ body{
   font-size:14px;
   font-weight:600;
   cursor:help;
-  box-shadow:0 5px 14px rgba(0,119,182,.12);
+  box-shadow:0 5px 14px var(--tint-0-119-182-p12);
 }
-.inline-help:hover,.inline-help:focus-visible{background:#f7fbff;border-color:var(--blue)}
+.inline-help:hover,.inline-help:focus-visible{background:var(--ink-f7fbff);border-color:var(--blue)}
 .inline-help[data-tip]::after,.ui-tooltip[data-tip]::after{
   content:attr(data-tip);
   position:absolute;
   right:-2px;
   top:calc(100% + 10px);
   width:min(360px,42vw);
-  background:#16324a;
-  color:#fff;
+  background:var(--text);
+  color:var(--card);
   padding:12px 14px;
   border-radius:18px;
   font-size:13px;
   line-height:1.4;
   font-weight:600;
   text-align:left;
-  box-shadow:0 16px 28px rgba(22,50,74,.24);
+  box-shadow:0 16px 28px var(--tint-22-50-74-p24);
   opacity:0;
   transform:translateY(6px);
   transition:opacity .08s ease, transform .08s ease;
@@ -3635,16 +3847,8 @@ body{
   transform:translateY(-50%);
   margin:0;
 }
-.advanced{
-  display:block;
-  max-height:0;
-  opacity:0;
-  overflow:hidden;
-  background:linear-gradient(180deg,var(--panel) 0%, #f2f8fb 100%);
-  padding:0 20px;
-  transition:max-height .32s ease, opacity .22s ease, padding-bottom .22s ease;
-}
-.advanced.open{max-height:2200px;opacity:1;padding-bottom:20px}
+.advanced{display:none;padding:0 16px 16px}
+.advanced.open{display:block}
 .advanced-grid{
   display:grid;
   grid-template-columns:repeat(4,minmax(180px,1fr));
@@ -3655,9 +3859,9 @@ body{
 .advanced-block{
   margin-top:18px;
   padding:20px;
-  background:rgba(237,245,251,.78);
+  background:var(--tint-237-245-251-p78);
   border-radius:var(--radius-lg);
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.5);
+  box-shadow:inset 0 1px 0 var(--tint-255-255-255-p5);
 }
 .advanced-title{font-size:13px;font-weight:600;margin-bottom:12px;color:var(--blue-deep)}
 .checks{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:center}
@@ -3667,7 +3871,7 @@ body{
   gap:8px;
   padding:10px 14px;
   border-radius:999px;
-  background:rgba(255,255,255,.72);
+  background:var(--tint-255-255-255-p72);
   box-shadow:var(--shadow-soft);
 }
 .check input{margin:0;accent-color:var(--blue)}
@@ -3687,7 +3891,7 @@ body{
   color:var(--muted);
   min-height:18px;
   padding:10px 14px;
-  background:rgba(255,255,255,.72);
+  background:var(--tint-255-255-255-p72);
   border-radius:999px;
   box-shadow:var(--shadow-soft);
 }
@@ -3699,10 +3903,10 @@ body{
   margin-bottom:12px;
 }
 .statusbar.show{display:flex}
-.spinner{width:18px;height:18px;border:3px solid rgba(0,119,182,.2);border-top-color:var(--blue);border-radius:50%;animation:spin .8s linear infinite}
+.spinner{width:18px;height:18px;border:3px solid var(--tint-0-119-182-p2);border-top-color:var(--blue);border-radius:50%;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
-.progress{height:10px;background:var(--surface);border-radius:999px;overflow:hidden;flex:1;box-shadow:inset 0 1px 2px rgba(22,50,74,.05)}
-.progress>div{height:100%;background:linear-gradient(90deg,var(--blue-2),var(--blue));width:0;border-radius:999px}
+.progress{height:10px;background:var(--surface);border-radius:999px;overflow:hidden;flex:1;box-shadow:inset 0 1px 2px var(--tint-22-50-74-p05)}
+.progress>div{height:100%;background:var(--blue);width:100%;transform-origin:left;transform:scaleX(0);border-radius:999px}
 .status-text{min-width:380px;font-weight:600}
 .completeness{
   display:none;
@@ -3721,13 +3925,13 @@ body{
 .summary{display:grid;grid-template-columns:repeat(8,minmax(105px,1fr));gap:12px;margin-bottom:12px}
 .stat{
   padding:16px 14px 14px;
-  background:linear-gradient(180deg,#ffffff 0%, #f3f9fd 100%);
+  background:var(--panel);
   text-align:center;
 }
 .stat b{display:block;font-size:20px;margin-top:5px;color:var(--blue-deep)}
 .stat small{color:var(--muted);font-weight:600}
 .type-summary{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px}
-.type-pill{font-size:12px;background:var(--card);border-radius:999px;padding:8px 12px;color:#53606c}
+.type-pill{font-size:12px;background:var(--card);border-radius:999px;padding:8px 12px;color:var(--ink-53606c)}
 .results{overflow:hidden}
 .table-meta{
   padding:12px 16px;
@@ -3736,7 +3940,7 @@ body{
   justify-content:space-between;
   gap:12px;
   align-items:center;
-  background:linear-gradient(180deg,#ffffff 0%, #f5fafc 100%);
+  background:linear-gradient(180deg,var(--card) 0%, var(--ink-f5fafc) 100%);
 }
 .export-actions{display:flex;align-items:center;gap:8px}
 .export-btn{height:38px;border:0;border-radius:999px;background:var(--surface-2);color:var(--blue-deep);padding:0 13px 0 15px;display:inline-flex;align-items:center;gap:8px;font:inherit;font-size:12px;font-weight:600;cursor:pointer;box-shadow:var(--shadow-soft);transition:background .12s ease,transform .12s ease,color .12s ease}
@@ -3747,28 +3951,27 @@ body{
 table{border-collapse:separate;border-spacing:0 8px;width:100%;min-width:1850px;padding:0 10px 8px}
 th,td{padding:12px 10px;text-align:left;white-space:nowrap}
 th{
-  background:#edf6fb;
+  background:var(--ink-edf6fb);
   position:sticky;
   top:0;
   z-index:4;
   font-weight:600;
-  color:#476179;
+  color:var(--ink-476179);
   cursor:pointer;
   user-select:none;
-  box-shadow:inset 0 -1px 0 rgba(71,97,121,.10),0 5px 10px rgba(22,50,74,.04);
+  box-shadow:inset 0 -1px 0 var(--tint-71-97-121-p10),0 5px 10px var(--tint-22-50-74-p04);
 }
 thead th:first-child{border-top-left-radius:18px;border-bottom-left-radius:18px}
 thead th:last-child{border-top-right-radius:18px;border-bottom-right-radius:18px}
 th:hover{color:var(--blue-deep)}
 tbody tr{cursor:pointer;transition:transform .1s ease,filter .1s ease}
-tbody tr td{background:#f7fbfd}
+tbody tr td{background:var(--ink-f7fbfd)}
 tbody tr td:first-child{border-top-left-radius:22px;border-bottom-left-radius:22px}
 tbody tr td:last-child{border-top-right-radius:22px;border-bottom-right-radius:22px}
 tbody tr:hover{transform:translateY(-1px)}
-tbody tr:hover td{background:#edf7fd}
-tbody tr.last-viewed td{background:#dfedf7}
-tbody tr.last-viewed td:first-child{box-shadow:inset 3px 0 0 #72a7cc}
-tbody tr.last-viewed:hover td{background:#d4e7f4}
+tbody tr:hover td{background:var(--ink-edf7fd)}
+tbody tr.last-viewed td{background:var(--ink-dfedf7)}
+tbody tr.last-viewed:hover td{background:var(--ink-d4e7f4)}
 .muted{color:var(--muted)}
 .type{font-weight:600}
 .type,.type-pill,.detail-type-chip{color:var(--type-color);background-color:var(--type-tint)}
@@ -3780,12 +3983,12 @@ tbody tr.last-viewed:hover td{background:#d4e7f4}
 .empty{padding:58px 20px;text-align:center;color:var(--muted)}
 .pager{display:flex;align-items:center;justify-content:center;gap:10px;padding:12px 16px 16px;flex-wrap:wrap}
 .pager button{border:0;background:var(--surface);color:var(--blue-deep);cursor:pointer;padding:10px 14px;border-radius:999px;box-shadow:var(--shadow-soft);font-weight:600}
-.pager button:disabled{color:#b5c4d0;cursor:default;box-shadow:none;background:#eef3f6}
+.pager button:disabled{color:var(--muted);cursor:default;box-shadow:none;background:var(--ink-eef3f6)}
 .page-size{margin-left:auto;display:flex;align-items:center;gap:8px;color:var(--muted);font-weight:600}
 .page-size select{height:40px;background-color:var(--surface);padding:0 40px 0 12px;background-position:right 14px center}
-.modal{display:none;position:fixed;inset:0;background:rgba(12,19,29,.36);z-index:100;align-items:center;justify-content:center;padding:20px}
+.modal{display:none;position:fixed;inset:0;background:var(--tint-12-19-29-p36);z-index:100;align-items:center;justify-content:center;padding:20px}
 .modal.show{display:flex}
-.modal-box{width:min(1240px,97vw);max-height:92vh;overflow:hidden;background:#fff;border-radius:30px;box-shadow:0 26px 70px rgba(22,57,85,.22);display:flex;flex-direction:column}
+.modal-box{width:min(1240px,97vw);max-height:92vh;overflow:hidden;background:var(--card);border-radius:30px;box-shadow:0 26px 70px var(--tint-22-57-85-p22);display:flex;flex-direction:column}
 .modal-title{
   padding:20px 24px 8px;
   display:flex;
@@ -3806,24 +4009,24 @@ tbody tr.last-viewed:hover td{background:#d4e7f4}
 .modal-body{padding:8px 14px 20px 20px;margin-right:6px;overflow-y:auto;overflow-x:hidden;max-height:calc(92vh - 72px);scrollbar-gutter:stable;overscroll-behavior:contain}
 .modal-body::-webkit-scrollbar{width:10px}
 .modal-body::-webkit-scrollbar-track{background:transparent}
-.modal-body::-webkit-scrollbar-thumb{background:#c6d9e6;border:2px solid #fff;border-radius:999px}
-.modal-body::-webkit-scrollbar-thumb:hover{background:#a9c7da}
+.modal-body::-webkit-scrollbar-thumb{background:var(--ink-c6d9e6);border:2px solid var(--card);border-radius:999px}
+.modal-body::-webkit-scrollbar-thumb:hover{background:var(--ink-a9c7da)}
 .details-grid{display:flex;flex-direction:column;gap:12px;margin-bottom:13px}
-.detail-section{background:linear-gradient(180deg,#eef8fe 0%,#e5f3fb 100%);padding:12px 14px 14px;border-radius:26px}
+.detail-section{background:linear-gradient(180deg,var(--ink-eef8fe) 0%,var(--ink-e5f3fb) 100%);padding:12px 14px 14px;border-radius:26px}
 .detail-section-title{display:flex;align-items:center;gap:8px;color:var(--blue-deep);font-size:14px;font-weight:600;margin:0 0 10px 2px}
-.detail-section-title .section-dot{width:26px;height:26px;border-radius:999px;background:rgba(255,255,255,.75);display:flex;align-items:center;justify-content:center;color:var(--blue)}
+.detail-section-title .section-dot{width:26px;height:26px;border-radius:999px;background:var(--tint-255-255-255-p75);display:flex;align-items:center;justify-content:center;color:var(--blue)}
 .detail-section-grid{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:10px}
-.detail{position:relative;grid-column:span 3;padding:11px 13px;min-height:64px;overflow:hidden;background:rgba(255,255,255,.76);border-radius:19px;transition:background .12s ease,transform .12s ease,box-shadow .12s ease}
+.detail{position:relative;grid-column:span 3;padding:11px 13px;min-height:64px;overflow:hidden;background:var(--tint-255-255-255-p76);border-radius:19px;transition:background .12s ease,transform .12s ease,box-shadow .12s ease}
 .detail.wide{grid-column:span 4}
 .detail.xwide{grid-column:span 6}
 .detail.full{grid-column:1/-1}
 .detail small{display:block;color:var(--muted);margin-bottom:5px;font-weight:600}
 .detail-value{overflow-wrap:anywhere;word-break:break-word;line-height:1.35}
 .detail.copyable{cursor:pointer;user-select:none}
-.detail.copyable:hover,.detail-subfield.copyable:hover{background:#fff;box-shadow:0 7px 18px rgba(30,95,140,.09)}
+.detail.copyable:hover,.detail-subfield.copyable:hover{background:var(--card);box-shadow:0 7px 18px var(--tint-30-95-140-p09)}
 .detail.copyable:active,.detail-subfield.copyable:active{transform:scale(.992)}
 .detail.copied,.detail-subfield.copied{background:var(--green-soft)!important;box-shadow:none!important}
-.detail.copied:after,.detail-subfield.copied:after{content:'Скопировано';position:absolute;right:10px;top:8px;font-size:10px;font-weight:600;color:var(--green);background:#fff;padding:3px 7px;border-radius:999px}
+.detail.copied:after,.detail-subfield.copied:after{content:'Скопировано';position:absolute;right:10px;top:8px;font-size:10px;font-weight:600;color:var(--green);background:var(--card);padding:3px 7px;border-radius:999px}
 .detail-copy{position:absolute;right:10px;top:50%;transform:translateY(-50%);width:32px;height:32px;border:0;border-radius:999px;background:var(--surface-2);color:var(--blue);cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background .12s ease,color .12s ease,transform .12s ease}
 .detail-copy:hover{background:var(--blue-pale);color:var(--blue-deep);transform:translateY(-50%) scale(1.04)}
 .detail-copy svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
@@ -3831,8 +4034,8 @@ tbody tr.last-viewed:hover td{background:#d4e7f4}
 .detail-datetime{grid-column:span 4;padding:11px 12px;overflow:visible}
 .detail-datetime-title{display:block;color:var(--muted);margin-bottom:7px;font-weight:600;font-size:11px}
 .detail-datetime-fields{display:grid;grid-template-columns:1.35fr .8fr;gap:7px}
-.detail-subfield{position:relative;min-height:46px;padding:7px 10px;background:rgba(255,255,255,.66);border-radius:15px;display:flex;flex-direction:column;justify-content:center;transition:background .12s ease,transform .12s ease,box-shadow .12s ease}
-.detail-subfield small{margin:0 0 2px;color:var(--muted);font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.detail-subfield{position:relative;min-height:46px;padding:7px 10px;background:var(--tint-255-255-255-p66);border-radius:15px;display:flex;flex-direction:column;justify-content:center;transition:background .12s ease,transform .12s ease,box-shadow .12s ease}
+.detail-subfield small{margin:0 0 2px;color:var(--muted);font-size:11px;font-weight:600}
 .detail-address{padding-right:52px}
 .raw-details{margin-top:13px;background:var(--surface);border-radius:22px;overflow:hidden;box-shadow:var(--shadow-soft)}
 .extra-details .details-grid{padding:0 12px 12px;margin:0}
@@ -3843,19 +4046,19 @@ tbody tr.last-viewed:hover td{background:#d4e7f4}
 .raw-details[open] summary:after{transform:rotate(180deg)}
 .raw-content{padding:0 12px 12px}
 .raw-actions{display:flex;justify-content:flex-end;margin:0 0 8px}
-pre{margin:0;background:#112031;color:#d8e2ec;border-radius:18px;padding:16px;overflow:auto;max-height:420px;font-family:var(--font-mono);font-size:12px}
+pre{margin:0;background:var(--ink-112031);color:var(--ink-d8e2ec);border-radius:18px;padding:16px;overflow:auto;max-height:420px;font-family:var(--font-mono);font-size:12px}
 button,input,select,textarea{font-family:inherit}
 b,strong{font-weight:600}
 body{font-weight:400;font-synthesis:none}
 .brand,.panel-name b,th,.advanced-title,.modal-title,.receipt-heading,.receipt-section-title{font-family:var(--font-heading);font-weight:600}
 #detailsModal .modal-box{width:min(880px,97vw);border:2px solid var(--type-color)}
-.receipt{max-width:700px;width:100%;margin:12px auto 0;padding:20px 24px;color:#243242;font-family:var(--font-ui);font-size:17px;line-height:1.5}
-.receipt-heading{margin:0 0 20px;text-align:center;font-size:24px;line-height:1.3;font-weight:600;text-transform:uppercase;color:var(--type-color);overflow-wrap:anywhere}
-.receipt-section{padding:12px 0;border-top:1px dashed #c3cdd5}
-.receipt-section-title{text-align:center;margin:0 0 7px;font-size:16px;font-weight:600;color:#556675}
+.receipt{max-width:700px;width:100%;margin:12px auto 0;padding:20px 24px;color:var(--ink-243242);font-family:var(--font-ui);font-size:17px;line-height:1.5}
+.receipt-heading{margin:0 0 20px;text-align:center;font-size:24px;line-height:1.3;font-weight:600;color:var(--type-color);overflow-wrap:anywhere}
+.receipt-section{padding:12px 0;border-top:1px dashed var(--ink-c3cdd5)}
+.receipt-section-title{text-align:center;margin:0 0 7px;font-size:16px;font-weight:600;color:var(--ink-556675)}
 .receipt-row{position:relative;display:grid;grid-template-columns:minmax(0,44%) minmax(0,1fr);gap:12px;padding:7px 2px;font-size:17px;line-height:1.5;border-radius:4px;overflow-wrap:anywhere}
-.receipt-label{color:#526271}.receipt-value{text-align:right;min-width:0;font-size:21px;font-variant-numeric:tabular-nums}
-.receipt-row.copyable{cursor:pointer}.receipt-row.copyable:hover{background:#eef4f8}
+.receipt-label{color:var(--ink-526271)}.receipt-value{text-align:right;min-width:0;font-size:21px;font-variant-numeric:tabular-nums}
+.receipt-row.copyable{cursor:pointer}.receipt-row.copyable:hover{background:var(--bg)}
 .receipt-row.copied{background:var(--green-soft)}.receipt-total,.receipt-total .receipt-value{font-size:25px;font-weight:600}
 .receipt-address,.receipt-address *{user-select:text;cursor:text}
 .receipt-extra{max-width:700px;width:100%;margin:auto;padding:0 12px 12px}
@@ -3871,24 +4074,24 @@ body{font-weight:400;font-synthesis:none}
   #detailsModal .detail-title-actions{margin-left:0;width:100%;justify-content:space-between}
   #detailsModal .close-x{flex-shrink:0}
 }
-.copy-toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,16px);z-index:250;background:#10283d;color:#fff;padding:9px 15px;border-radius:999px;font-size:12px;font-weight:600;opacity:0;pointer-events:none;transition:opacity .14s ease,transform .14s ease;box-shadow:0 10px 30px rgba(0,0,0,.18)}
+.copy-toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,16px);z-index:250;background:var(--ink-10283d);color:var(--card);padding:9px 15px;border-radius:999px;font-size:12px;font-weight:600;opacity:0;pointer-events:none;transition:opacity .14s ease,transform .14s ease;box-shadow:0 10px 30px var(--tint-0-0-0-p18)}
 .copy-toast.show{opacity:1;transform:translate(-50%,0)}
 @media(max-width:900px){.detail,.detail.wide,.detail.xwide,.detail-datetime{grid-column:span 6}.detail-section-grid{grid-template-columns:repeat(12,minmax(0,1fr))}}
 @media(max-width:620px){.detail,.detail.wide,.detail.xwide,.detail-datetime{grid-column:1/-1}}
 .failure-list{max-height:440px;overflow:auto;background:var(--bg-soft);border-radius:var(--radius-lg);padding:10px}
-.failure-row{padding:11px 12px;background:#fff;margin-bottom:8px}
+.failure-row{padding:11px 12px;background:var(--card);margin-bottom:8px}
 .failure-row:last-child{margin-bottom:0}
 .failure-row code{font-family:var(--font-mono);font-size:12px}
 #failedDetailsBtn,#catalogRetryBtn,#retryBtn{margin-left:8px}
 
 .topbar-actions{margin-left:auto;display:flex;align-items:center;gap:10px}
-.version-button{display:inline-flex;align-items:center;gap:6px;text-decoration:none}.version-chip.version-button.update-available{background:var(--red);color:#fff}.version-alert{font-size:14px;line-height:1;font-weight:800}
+.version-button{display:inline-flex;align-items:center;gap:6px;text-decoration:none}.version-chip.version-button.update-available{background:var(--red);color:var(--card)}.version-alert{font-size:14px;line-height:1;font-weight:800}
 .version-chip{font-size:11px;color:var(--muted);background:var(--surface);padding:7px 10px;border-radius:999px;font-weight:600}
 .reset-group{display:inline-flex;align-items:center;gap:8px}.reset-caption{color:var(--muted);font-size:12px;font-weight:600}
 .ui-tooltip{position:relative;z-index:12}.reset-arrow{font-size:18px;font-weight:800;font-synthesis:weight;line-height:1}
 .reset-control{display:inline-flex;flex-shrink:0;border:1px solid var(--blue-pale);border-radius:999px;background:var(--surface-2)}
 .reset-control button{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--blue-deep);padding:9px 12px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
-.reset-control button+button{border-left:1px solid var(--blue-pale)}
+.reset-control{gap:2px}
 .reset-control button:first-child{border-radius:999px 0 0 999px}.reset-control button:last-child{border-radius:0 999px 999px 0}
 .reset-control button:hover,.reset-control button:focus-visible{background:var(--blue-pale)}
 .reset-control #resetEverythingBtn{background:var(--blue-pale)}
@@ -3896,7 +4099,7 @@ body{font-weight:400;font-synthesis:none}
 #emptyText{display:block}
 .empty .restore-result{margin:12px auto 0}
 .api-key-btn{border:0;background:var(--surface-2);color:var(--blue-deep);border-radius:999px;height:38px;padding:0 14px;font-weight:600;cursor:pointer;box-shadow:var(--shadow-soft);max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.api-key-btn.active{background:var(--blue);color:#fff}
+.api-key-btn.active{background:var(--blue);color:var(--card)}
 .key-list{display:flex;flex-direction:column;gap:10px;margin:10px 0 16px}
 .key-row{display:flex;align-items:center;gap:12px;background:var(--surface);padding:12px 14px;border-radius:22px}
 .key-main{flex:1;min-width:0}.key-main b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.key-main small{color:var(--muted)}
@@ -3954,9 +4157,9 @@ body{font-weight:400;font-synthesis:none}
 /* Icon ink follows the original blue palette, with heavier glyphs/strokes only. */
 .btn.icon,.token-add,.token button,.inline-help,.close-x,.pager button{font-weight:800;font-synthesis:weight}
 .btn.icon,.token button,.close-x{color:var(--blue-deep)}
-.btn.icon.open{color:#fff}
+.btn.icon.open{color:var(--card)}
 .inline-help{color:var(--blue)}
-.token-add{color:#fff}
+.token-add{color:var(--card)}
 .pager button:not(:disabled){color:var(--blue-deep)}
 .raw-details summary:after{color:var(--blue-deep);font-weight:800;font-synthesis:weight}
 .export-btn svg,.detail-open-tab svg,.key-reveal svg,.secret-toggle svg{stroke-width:2.2}
@@ -3970,32 +4173,85 @@ body{font-weight:400;font-synthesis:none}
   .panel-main>.action-field .btn.icon{width:100%}
 }
 
+/* Keep the existing workbench and its two distinct filter panels. */
+:where(button,a[href],input,select,textarea,summary,[tabindex]):focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+.table-sort:focus-visible,.table-open:focus-visible,.token-input:focus-visible{outline-offset:-2px}
+.brand{margin:0;text-wrap:balance;min-width:0;line-height:1.25;overflow-wrap:break-word}
+.brand span{margin-inline-start:.35em}
+.panel-name h2{margin:0;text-wrap:balance;font-size:19px;line-height:1.2;font-weight:600;overflow-wrap:break-word}
+.panel{border-radius:var(--radius-lg)}
+.stat{box-shadow:none;border-radius:var(--radius-sm);padding:12px 8px}
+.stat b,td,.pager{font-variant-numeric:tabular-nums}
+.stat small{display:block;font-size:12px}
+.version-button{min-height:36px;display:inline-flex;align-items:center}
+#loadManualFields{grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))}
+.load-preset-controls{grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:12px}
+.load-preset-controls .btn{min-height:44px}
+.modal-box{max-width:100%;max-height:min(92dvh,100%)}
+.modal-body{min-height:0;max-height:none}
+.modal-open{overflow-y:hidden}
+.gear svg,.settings-button svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle}
+.table-sort,.table-open{padding:0;border:0;background:transparent;color:inherit;font:inherit;text-align:start;cursor:pointer}
+.inline-help{min-width:32px;width:32px;height:32px}
+.table-sort{min-height:32px;white-space:nowrap}
+.table-sort::after{display:inline-block;width:1em;margin-inline-start:4px}
+[aria-sort="ascending"] .table-sort::after{content:'▲'}
+[aria-sort="descending"] .table-sort::after{content:'▼'}
+.table-open{text-decoration:underline;text-underline-offset:3px;color:var(--blue-deep);min-height:28px}
+.table-wrap:focus-visible{outline-offset:-2px}
+.status-text{min-width:0;min-height:20px}
+.statusbar .progress{min-width:64px}
+.export-btn:disabled{opacity:.55;cursor:not-allowed;transform:none}
+.reset-group{flex-wrap:wrap;min-width:0}
+@media(max-width:1040px){.statusbar .progress{width:100%;flex:none}.statusbar{gap:8px}.panel-main>.action-field label{display:none}}
+@media(max-width:640px){
+  .topbar{position:relative;gap:8px}.topnote{display:none}.topbar-actions{margin-left:0;gap:8px}
+  .reset-group{order:1;flex-basis:100%}.reset-control button{padding-inline:8px}
+  .page{padding:8px}.panel-main{padding:12px;gap:8px}.panel-name{min-height:0}
+  .panel-name h2{font-size:17px}.summary{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .modal{padding:12px}.modal-title{padding:12px 12px 4px;gap:8px}.modal-title .close-x{flex-shrink:0}
+  .modal-body{padding:8px 12px 16px;margin-right:0}
+  .key-add-grid,.load-preset-controls{grid-template-columns:minmax(0,1fr)}
+  .key-add-grid>.btn,.settings-section .btn{width:100%;white-space:normal;height:auto;min-height:44px;padding-block:6px}
+  .key-row{flex-wrap:wrap}.key-main{min-width:0;overflow-wrap:anywhere}
+  .advanced{padding-inline:8px}.advanced-block,.advanced-footer{padding-inline:8px}
+  .table-wrap th:first-child,.table-wrap td:first-child{position:sticky;left:0;z-index:2}
+  .table-wrap th:first-child{z-index:5}
+  .table-wrap :is(th,td):first-child{width:128px;max-width:128px;white-space:normal}
+  .table-wrap :is(th,td):nth-child(2){max-width:220px;white-space:normal;overflow-wrap:anywhere}
+  .page-size{margin-left:0}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{transition:none!important;scroll-behavior:auto!important}
+  .spinner{animation:none}
+}
+
 </style>
 </head>
 <body>
-<div class="topbar"><div class="brand">Первый ОФД <span>• Фискальные документы</span></div><div class="topnote">локальное веб-приложение • Universal API</div><div class="topbar-actions"><a id="versionBtn" class="version-chip version-button ui-tooltip" href="https://github.com/4geg/1ofd-fiscal-docs" target="_blank" rel="noopener" data-tip="Открыть GitHub">v1.7.8M<span id="versionAlert" class="version-alert" style="display:none">!</span></a><div class="reset-group"><span class="reset-caption">Сброс</span><div class="reset-control" role="group" aria-label="Сброс фильтров и результата"><button id="resetAllFiltersBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры" aria-label="Сбросить фильтры"><span class="reset-arrow" aria-hidden="true">↻</span>Фильтры</button><button id="resetEverythingBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры и результат" aria-label="Сбросить фильтры и результат"><span class="reset-arrow" aria-hidden="true">↻</span>Всё</button><button id="resetLoadedResultBtn" class="ui-tooltip" type="button" data-tip="Сбросить результат" aria-label="Сбросить результат"><span class="reset-arrow" aria-hidden="true">↻</span>Результат</button></div></div><button id="settingsBtn" class="api-key-btn settings-button" type="button" aria-label="Открыть настройки"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9 3 1-1h4l1 1 .5 2 2 1 2-.5 2 3-.5 2-1.5 1v2l1.5 1 .5 2-2 3-2-.5-2 1-.5 2-1 1h-4l-1-1-.5-2-2-1-2 .5-2-3 .5-2L4 14v-2l-1.5-1L2 9l2-3 2 .5 2-1L9 3Z"/><circle cx="12" cy="12" r="3"/></svg>НАСТРОЙКИ</button><button id="apiKeyBtn" class="api-key-btn">API-ключ</button></div></div>
-<div class="page">
+<header class="topbar"><h1 class="brand">Первый ОФД <span>Фискальные документы</span></h1><div class="topnote">Локальная работа через Universal API</div><div class="topbar-actions"><a id="versionBtn" class="version-chip version-button ui-tooltip" href="https://github.com/4geg/1ofd-fiscal-docs" target="_blank" rel="noopener" data-tip="Открыть GitHub">v__APP_VERSION__<span id="versionAlert" class="version-alert" style="display:none">!</span></a><div class="reset-group"><span class="reset-caption">Сброс</span><div class="reset-control" role="group" aria-label="Сброс фильтров и результата"><button id="resetAllFiltersBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры" aria-label="Сбросить фильтры"><span class="reset-arrow" aria-hidden="true">↻</span>Фильтры</button><button id="resetEverythingBtn" class="ui-tooltip" type="button" data-tip="Сбросить фильтры и результат" aria-label="Сбросить фильтры и результат"><span class="reset-arrow" aria-hidden="true">↻</span>Всё</button><button id="resetLoadedResultBtn" class="ui-tooltip" type="button" data-tip="Сбросить результат" aria-label="Сбросить результат"><span class="reset-arrow" aria-hidden="true">↻</span>Результат</button></div></div><button id="settingsBtn" class="api-key-btn settings-button" type="button" aria-label="Открыть настройки"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9 3 1-1h4l1 1 .5 2 2 1 2-.5 2 3-.5 2-1.5 1v2l1.5 1 .5 2-2 3-2-.5-2 1-.5 2-1 1h-4l-1-1-.5-2-2-1-2 .5-2-3 .5-2L4 14v-2l-1.5-1L2 9l2-3 2 .5 2-1L9 3Z"/><circle cx="12" cy="12" r="3"/></svg>Настройки</button><button id="apiKeyBtn" class="api-key-btn">API-ключ</button></div></header>
+<main class="page">
 
   <section class="panel" id="apiPanel">
     <div class="panel-main">
-      <div class="panel-name"><b>Настройки запроса по API</b></div>
-      <div class="field"><label>Период с</label><input id="dateFrom" type="date" class="input"></div>
-      <div class="field"><label>Период по</label><input id="dateTo" type="date" class="input"></div>
-      <div class="field token-field"><label>Фильтр значений при запросе по API</label><div class="tokenbox"><div id="apiTokens" class="token-list"></div><div class="token-entry"><input id="apiTokenInput" class="token-input" aria-label="Фильтр запроса к API" placeholder="РНМ, ЗН ККТ/ФН, название или адрес · несколько значений через «;» · Enter — добавить" title="РНМ, ЗН ККТ/ФН, название или адрес · несколько значений через «;» · Enter — добавить"><span class="token-hint" aria-hidden="true">РНМ, ЗН ККТ/ФН, название или адрес · несколько значений через «;» · Enter — добавить</span></div><button class="inline-help inside" type="button" data-tip="Можно добавить несколько значений. Например, если ввести три РНМ, программа будет искать документы только по этим трём кассам. Допускаются РНМ, ЗН ККТ, ЗН ФН, название и адрес; для ФД, ФПД и точного типа идентификатора используй Умный CSV-фильтр. Вводи значения через ; и нажимай Enter: условия работают по ИЛИ, запятые сохраняются. Верхняя панель задаёт условия нового запроса к ОФД.">!</button><button id="apiTokenAdd" class="token-add" title="Добавить условие">+</button></div></div>
-      <div class="field action-field"><label>&nbsp;</label><button id="apiAdvancedBtn" class="btn icon gear" title="Расширенные настройки">⚙&#xfe0e;</button></div>
+      <div class="panel-name"><h2>Запрос в Первый ОФД</h2></div>
+      <div class="field"><label for="dateFrom">Период с</label><input id="dateFrom" type="date" class="input"></div>
+      <div class="field"><label for="dateTo">Период по</label><input id="dateTo" type="date" class="input"></div>
+      <div class="field token-field"><label for="apiTokenInput">Значения для запроса</label><div class="tokenbox"><div id="apiTokens" class="token-list"></div><div class="token-entry"><input id="apiTokenInput" class="token-input" aria-label="Фильтр запроса к API" placeholder="РНМ, ЗН ККТ/ФН, название или адрес. Разделитель «;», затем Enter" title="РНМ, ЗН ККТ/ФН, название или адрес. Разделитель «;», затем Enter"><span class="token-hint" aria-hidden="true">РНМ, ЗН ККТ/ФН, название или адрес. Разделитель «;», затем Enter</span></div><button class="inline-help inside" type="button" data-tip="Можно добавить несколько значений. Например, если ввести три РНМ, программа будет искать документы только по этим трём кассам. Допускаются РНМ, ЗН ККТ, ЗН ФН, название и адрес; для ФД, ФПД и точного типа идентификатора используй Умный CSV-фильтр. Вводи значения через ; и нажимай Enter: условия работают по ИЛИ, запятые сохраняются. Верхняя панель задаёт условия нового запроса к ОФД.">!</button><button id="apiTokenAdd" class="token-add" title="Добавить условие">+</button></div></div>
+      <div class="field action-field"><label>&nbsp;</label><button id="apiAdvancedBtn" class="btn icon gear" title="Расширенные настройки запроса" aria-label="Расширенные настройки запроса" aria-controls="apiAdvanced" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3h4l.7 2.4 2 .9 2.3-1.1 2.8 2.8-1.1 2.3.8 2 2.5.7v4l-2.5.7-.8 2 1.1 2.3-2.8 2.8-2.3-1.1-2 .8L14 27h-4l-.7-2.5-2-.8L5 24.8 2.2 22l1.1-2.3-.8-2L0 17v-4l2.5-.7.8-2L2.2 8 5 5.2l2.3 1.1 2-.9z" transform="translate(2 0) scale(.83)"></path><circle cx="12" cy="12.5" r="3"></circle></svg></button></div>
       <div class="field action-field main-action"><label>&nbsp;</label><button id="searchBtn" class="btn primary">Запросить</button></div>
     </div>
     <div id="apiAdvanced" class="advanced">
       <div class="advanced-grid">
-        <div class="field"><label>Время с</label><input id="timeFrom" type="time" class="input" value="00:00"></div>
-        <div class="field"><label>Время по</label><input id="timeTo" type="time" class="input" value="23:59"></div>
-        <div class="field"><label>РНМ (точный поиск только по регистрационному номеру)</label><input id="qRnm" class="input" placeholder="целиком или часть"></div>
-        <div class="field"><label>ЗН ККТ (точный поиск только по заводскому номеру)</label><input id="qKkt" class="input" placeholder="целиком или часть"></div>
-        <div class="field"><label>ЗН ФН (точный поиск только по заводскому номеру ФН)</label><input id="qFn" class="input" placeholder="целиком или часть"></div>
-        <div class="field"><label>Внутреннее имя в ОФД (точный поиск по наименованию ККТ в ОФД)</label><input id="qInternal" class="input" placeholder="АЗС №…, касса …"></div>
-        <div class="field"><label>Место установки (точный поиск по наименованию места установки из данных регистрации ККТ)</label><input id="qRetail" class="input" placeholder="название или часть"></div>
-        <div class="field"><label>Адрес установки (точный поиск по адресу места установки ККТ)</label><input id="qAddress" class="input" placeholder="адрес или часть"></div>
-        <div class="field"><label>Номер смены</label><input id="qShift" class="input" inputmode="numeric" placeholder="например 415"></div>
+        <div class="field"><label for="timeFrom">Время с</label><input id="timeFrom" type="time" class="input" value="00:00"></div>
+        <div class="field"><label for="timeTo">Время по</label><input id="timeTo" type="time" class="input" value="23:59"></div>
+        <div class="field"><label for="qRnm">РНМ (точный поиск только по регистрационному номеру)</label><input id="qRnm" class="input" placeholder="целиком или часть"></div>
+        <div class="field"><label for="qKkt">ЗН ККТ (точный поиск только по заводскому номеру)</label><input id="qKkt" class="input" placeholder="целиком или часть"></div>
+        <div class="field"><label for="qFn">ЗН ФН (точный поиск только по заводскому номеру ФН)</label><input id="qFn" class="input" placeholder="целиком или часть"></div>
+        <div class="field"><label for="qInternal">Внутреннее имя в ОФД (точный поиск по наименованию ККТ в ОФД)</label><input id="qInternal" class="input" placeholder="АЗС №…, касса …"></div>
+        <div class="field"><label for="qRetail">Место установки (точный поиск по наименованию места установки из данных регистрации ККТ)</label><input id="qRetail" class="input" placeholder="название или часть"></div>
+        <div class="field"><label for="qAddress">Адрес установки (точный поиск по адресу места установки ККТ)</label><input id="qAddress" class="input" placeholder="адрес или часть"></div>
+        <div class="field"><label for="qShift">Номер смены</label><input id="qShift" class="input" inputmode="numeric" placeholder="например 415"></div>
       </div>
       <div class="advanced-block">
         <div class="advanced-title">Типы фискальных документов</div>
@@ -4016,56 +4272,56 @@ body{font-weight:400;font-synthesis:none}
       <div class="advanced-block">
         <div class="advanced-title">Статус документа в ФНС</div>
         <div class="checks">
-          <label class="check"><input class="apiStatus" type="checkbox" value="OK"> OK — отправлен</label>
-          <label class="check"><input class="apiStatus" type="checkbox" value="WARNING"> WARNING — мягкий карантин</label>
-          <label class="check"><input class="apiStatus" type="checkbox" value="ERROR"> ERROR — жёсткий карантин</label>
-          <label class="check"><input class="apiStatus" type="checkbox" value="WAITING"> WAITING — ожидается отправка</label>
+          <label class="check"><input class="apiStatus" type="checkbox" value="OK"> Отправлен</label>
+          <label class="check"><input class="apiStatus" type="checkbox" value="WARNING"> Мягкий карантин</label>
+          <label class="check"><input class="apiStatus" type="checkbox" value="ERROR"> Жёсткий карантин</label>
+          <label class="check"><input class="apiStatus" type="checkbox" value="WAITING"> Ожидает отправки</label>
         </div>
       </div>
       <div class="filter-csv-actions"><button class="btn mini" type="button" data-csv-target="api">Умный CSV-фильтр</button><a class="btn mini" href="/static/docs/csv_filter_guide.pdf" target="_blank" rel="noopener">Инструкция</a><a class="btn mini" href="/static/docs/csv_filter_template.csv" download="csv_filter_template.csv">Шаблон CSV</a></div>
-      <div class="advanced-footer"><div id="apiFilterSummary" class="active-filters">Основные типы • весь день • 120 параллельных запросов</div><label class="check"><input id="qRefresh" type="checkbox"> обновить каталог ККТ перед запросом</label></div>
+      <div class="advanced-footer"><div id="apiFilterSummary" class="active-filters">Основные типы, весь день</div><label class="check"><input id="qRefresh" type="checkbox"> обновить каталог ККТ перед запросом</label></div>
     </div>
   </section>
 
-  <div id="statusbar" class="statusbar"><div class="spinner"></div><div class="status-text" id="statusText">Подготовка…</div><div class="progress"><div id="progressBar"></div></div><button id="stopSearchBtn" class="btn stop-search" type="button">Стоп</button></div>
+  <div id="statusbar" class="statusbar"><div class="spinner"></div><div class="status-text" id="statusText" role="status">Подготовка…</div><div class="progress"><div id="progressBar"></div></div><button id="stopSearchBtn" class="btn stop-search" type="button">Стоп</button></div>
   <div id="memoryWarning" class="heavy-note" style="display:none;margin:10px 12px">Большая выборка, возможна высокая нагрузка на ПК. Документы сохраняются на диске и показываются страницами.</div>
   <div id="completeness" class="completeness"><div class="complete-main"><b id="completeTitle"></b><div id="completeSub" class="complete-sub"></div></div><div><button id="failedDetailsBtn" class="btn" style="display:none">Что не проверено</button> <button id="catalogRetryBtn" class="btn warn" style="display:none">Обновить ККТ и повторить</button> <button id="retryBtn" class="btn warn" style="display:none">Повторить неудачные</button></div></div>
 
   <div class="summary">
     <div class="stat"><small>Загружено ФД</small><b id="sLoaded">0</b></div>
     <div class="stat"><small>Показано</small><b id="sShown">0</b></div>
-    <div class="stat"><small>ККТ в парке</small><b id="sKkt">—</b></div>
-    <div class="stat"><small>ККТ в API-запросе</small><b id="sMatchedKkt">—</b></div>
-    <div class="stat"><small>Проверено запросов</small><b id="sChecked">—</b></div>
-    <div class="stat"><small>Не проверено</small><b id="sFailed">—</b></div>
-    <div class="stat"><small>Неоднозначных ФН</small><b id="sUncertain">—</b></div>
-    <div class="stat"><small>Время API</small><b id="sTime">—</b></div>
+    <div class="stat"><small>ККТ в парке</small><b id="sKkt">н/д</b></div>
+    <div class="stat"><small>ККТ в API-запросе</small><b id="sMatchedKkt">н/д</b></div>
+    <div class="stat"><small>Проверено запросов</small><b id="sChecked">н/д</b></div>
+    <div class="stat"><small>Не проверено</small><b id="sFailed">н/д</b></div>
+    <div class="stat"><small>Неоднозначных ФН</small><b id="sUncertain">н/д</b></div>
+    <div class="stat"><small>Время API</small><b id="sTime">н/д</b></div>
   </div>
   <div id="typeSummary" class="type-summary"></div>
 
   <section class="panel" id="resultPanel">
     <div class="panel-main">
-      <div class="panel-name"><b>Поиск и фильтры по результатам запроса</b></div>
-      <div class="field"><label>Период с</label><input id="rDateFrom" type="date" class="input"></div>
-      <div class="field"><label>Период по</label><input id="rDateTo" type="date" class="input"></div>
-      <div class="field token-field"><label>Поиск по результатам</label><div class="tokenbox"><div id="resultTokens" class="token-list"></div><div class="token-entry"><input id="resultTokenInput" class="token-input" aria-label="Фильтр загруженного результата" placeholder="РНМ, ЗН ККТ/ФН, ФД/ФПД, название или адрес · несколько значений через «;» · Enter — добавить" title="РНМ, ЗН ККТ/ФН, ФД/ФПД, название или адрес · несколько значений через «;» · Enter — добавить"><span class="token-hint" aria-hidden="true">РНМ, ЗН ККТ/ФН, ФД/ФПД, название или адрес · несколько значений через «;» · Enter — добавить</span></div><button class="inline-help inside" type="button" data-tip="Можно добавить несколько значений. Например, если ввести три РНМ, программа покажет загруженные документы только по этим трём кассам. Допускаются РНМ, ЗН ККТ, ЗН ФН, ФД, ФПД, название и адрес; для точного типа идентификатора используй Умный CSV-фильтр. Вводи значения через ; и нажимай Enter: условия работают по ИЛИ, запятые сохраняются. Нижняя панель фильтрует уже загруженные документы без нового запроса к ОФД.">!</button><button id="resultTokenAdd" class="token-add" title="Добавить условие">+</button></div></div>
-      <div class="field action-field"><label>&nbsp;</label><button id="resultAdvancedBtn" class="btn icon gear" title="Расширенные фильтры">⚙&#xfe0e;</button></div>
+      <div class="panel-name"><h2>Фильтры по результатам</h2></div>
+      <div class="field"><label for="rDateFrom">Период с</label><input id="rDateFrom" type="date" class="input"></div>
+      <div class="field"><label for="rDateTo">Период по</label><input id="rDateTo" type="date" class="input"></div>
+      <div class="field token-field"><label for="resultTokenInput">Поиск по результатам</label><div class="tokenbox"><div id="resultTokens" class="token-list"></div><div class="token-entry"><input id="resultTokenInput" class="token-input" aria-label="Фильтр загруженного результата" placeholder="РНМ, ЗН ККТ/ФН, ФД/ФПД, название или адрес. Разделитель «;», затем Enter" title="РНМ, ЗН ККТ/ФН, ФД/ФПД, название или адрес. Разделитель «;», затем Enter"><span class="token-hint" aria-hidden="true">РНМ, ЗН ККТ/ФН, ФД/ФПД, название или адрес. Разделитель «;», затем Enter</span></div><button class="inline-help inside" type="button" data-tip="Можно добавить несколько значений. Например, если ввести три РНМ, программа покажет загруженные документы только по этим трём кассам. Допускаются РНМ, ЗН ККТ, ЗН ФН, ФД, ФПД, название и адрес; для точного типа идентификатора используй Умный CSV-фильтр. Вводи значения через ; и нажимай Enter: условия работают по ИЛИ, запятые сохраняются. Нижняя панель фильтрует уже загруженные документы без нового запроса к ОФД.">!</button><button id="resultTokenAdd" class="token-add" title="Добавить условие">+</button></div></div>
+      <div class="field action-field"><label>&nbsp;</label><button id="resultAdvancedBtn" class="btn icon gear" title="Расширенные фильтры результата" aria-label="Расширенные фильтры результата" aria-controls="resultAdvanced" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3h4l.7 2.4 2 .9 2.3-1.1 2.8 2.8-1.1 2.3.8 2 2.5.7v4l-2.5.7-.8 2 1.1 2.3-2.8 2.8-2.3-1.1-2 .8L14 27h-4l-.7-2.5-2-.8L5 24.8 2.2 22l1.1-2.3-.8-2L0 17v-4l2.5-.7.8-2L2.2 8 5 5.2l2.3 1.1 2-.9z" transform="translate(2 0) scale(.83)"></path><circle cx="12" cy="12.5" r="3"></circle></svg></button></div>
       <div class="field action-field main-action"><label>&nbsp;</label><button id="applyResultBtn" class="btn primary">Применить</button></div>
     </div>
     <div id="resultAdvanced" class="advanced">
       <div class="advanced-grid">
-        <div class="field"><label>Время с</label><input id="rTimeFrom" type="time" class="input" value="00:00"></div>
-        <div class="field"><label>Время по</label><input id="rTimeTo" type="time" class="input" value="23:59"></div>
-        <div class="field"><label>РНМ (точный поиск только по регистрационному номеру)</label><input id="rRnm" class="input" placeholder="целиком или часть"></div>
-        <div class="field"><label>ЗН ККТ (точный поиск только по заводскому номеру)</label><input id="rKkt" class="input" placeholder="целиком или часть"></div>
-        <div class="field"><label>ЗН ФН (точный поиск только по заводскому номеру ФН)</label><input id="rFn" class="input" placeholder="целиком или часть"></div>
-        <div class="field"><label>ФД</label><input id="rFd" class="input" placeholder="номер или часть"></div>
-        <div class="field"><label>ФПД</label><input id="rFpd" class="input" placeholder="значение или часть"></div>
-        <div class="field"><label>Номер смены</label><input id="rShift" class="input" placeholder="например 415"></div>
-        <div class="field"><label>Внутреннее имя в ОФД (точный поиск по наименованию ККТ в ОФД)</label><input id="rInternal" class="input" placeholder="название или часть"></div>
-        <div class="field"><label>Место установки (точный поиск по наименованию места установки из данных регистрации ККТ)</label><input id="rRetail" class="input" placeholder="название или часть"></div>
-        <div class="field"><label>Адрес установки (точный поиск по адресу места установки ККТ)</label><input id="rAddress" class="input" placeholder="адрес или часть"></div>
-        <div class="field"><label>Статус ФЛК / описание ФНС</label><input id="rStatus" class="input" placeholder="OK, ошибка, текст…"></div>
+        <div class="field"><label for="rTimeFrom">Время с</label><input id="rTimeFrom" type="time" class="input" value="00:00"></div>
+        <div class="field"><label for="rTimeTo">Время по</label><input id="rTimeTo" type="time" class="input" value="23:59"></div>
+        <div class="field"><label for="rRnm">РНМ (точный поиск только по регистрационному номеру)</label><input id="rRnm" class="input" placeholder="целиком или часть"></div>
+        <div class="field"><label for="rKkt">ЗН ККТ (точный поиск только по заводскому номеру)</label><input id="rKkt" class="input" placeholder="целиком или часть"></div>
+        <div class="field"><label for="rFn">ЗН ФН (точный поиск только по заводскому номеру ФН)</label><input id="rFn" class="input" placeholder="целиком или часть"></div>
+        <div class="field"><label for="rFd">ФД</label><input id="rFd" class="input" placeholder="номер или часть"></div>
+        <div class="field"><label for="rFpd">ФПД</label><input id="rFpd" class="input" placeholder="значение или часть"></div>
+        <div class="field"><label for="rShift">Номер смены</label><input id="rShift" class="input" placeholder="например 415"></div>
+        <div class="field"><label for="rInternal">Внутреннее имя в ОФД (точный поиск по наименованию ККТ в ОФД)</label><input id="rInternal" class="input" placeholder="название или часть"></div>
+        <div class="field"><label for="rRetail">Место установки (точный поиск по наименованию места установки из данных регистрации ККТ)</label><input id="rRetail" class="input" placeholder="название или часть"></div>
+        <div class="field"><label for="rAddress">Адрес установки (точный поиск по адресу места установки ККТ)</label><input id="rAddress" class="input" placeholder="адрес или часть"></div>
+        <div class="field"><label for="rStatus">Статус ФЛК / описание ФНС</label><input id="rStatus" class="input" placeholder="OK, ошибка, текст…"></div>
       </div>
       <div class="advanced-block"><div class="advanced-title">Типы документов в уже загруженной выборке</div><div class="preset-row"><button class="btn mini" id="resultCoreTypes">Для действий в ЛК ФНС</button><button class="btn mini" id="resultAllTypes">Выбрать все</button><button class="btn mini" id="resultNoTypes">Снять все</button></div><div class="checks" id="resultTypeChecks">
         <label class="check"><input class="resultDocType" type="checkbox" value="registration" checked> Регистрация</label>
@@ -4085,20 +4341,20 @@ body{font-weight:400;font-synthesis:none}
 
   <div class="results">
     <div class="table-meta"><span id="tableInfo">Документов нет</span><div class="export-actions"><button id="csvBtn" class="export-btn" type="button"><span>CSV</span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v9"></path><path d="m6.5 8.5 3.5 3.5 3.5-3.5"></path><path d="M4 15.5h12"></path></svg></button><button id="jsonBtn" class="export-btn" type="button"><span>JSON</span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5v9"></path><path d="m6.5 8.5 3.5 3.5 3.5-3.5"></path><path d="M4 15.5h12"></path></svg></button></div></div>
-    <div class="table-wrap"><table><thead><tr>
-      <th data-sort="date_sort">Дата и время ФД</th><th data-sort="kkm_internal_name">Внутреннее имя в ОФД</th><th data-sort="kkm_reg_id">РНМ</th><th data-sort="type">Тип ФД</th><th data-sort="shift">Смена</th><th data-sort="fd">ФД</th><th data-sort="amount">Сумма</th><th data-sort="fpd">ФПД</th><th data-sort="fs_number">ЗН ФН</th><th data-sort="kkm_factory_number">ЗН ККТ</th><th data-sort="fns_flc_status">Статус ФНС</th><th data-sort="inserted_at_sort">Поступил в ОФД</th><th data-sort="address">Адрес</th>
-    </tr></thead><tbody id="rows"></tbody></table><div id="empty" class="empty"><span id="emptyText">Сначала выполни запрос в Первый ОФД.</span><button id="restoreLastResultBtn" class="btn mini restore-result" type="button" style="display:none">Восстановить последний результат</button></div></div>
-    <div class="pager"><button id="firstPage" title="Первая страница" aria-label="Первая страница">«</button><button id="prevPage" title="Предыдущая страница" aria-label="Предыдущая страница">‹</button><span id="pageText">Страница 0 из 0</span><button id="nextPage" title="Следующая страница" aria-label="Следующая страница">›</button><button id="lastPage" title="Последняя страница" aria-label="Последняя страница">»</button><div class="page-size">Показывать по <select id="pageSize" class="select" style="width:92px;height:38px"><option>20</option><option selected>50</option><option>100</option><option>200</option><option value="all">1000</option></select></div></div>
+    <div class="table-wrap" role="region" aria-label="Таблица фискальных документов" tabindex="0"><table><thead><tr>
+      <th scope="col" data-sort="date_sort" aria-sort="descending"><button type="button" class="table-sort" title="Дата и время ФД">Дата ФД</button></th><th scope="col" data-sort="kkm_internal_name"><button type="button" class="table-sort">Внутреннее имя в ОФД</button></th><th scope="col" data-sort="kkm_reg_id"><button type="button" class="table-sort">РНМ</button></th><th scope="col" data-sort="type"><button type="button" class="table-sort">Тип ФД</button></th><th scope="col" data-sort="shift"><button type="button" class="table-sort">Смена</button></th><th scope="col" data-sort="fd"><button type="button" class="table-sort">ФД</button></th><th scope="col" data-sort="amount"><button type="button" class="table-sort">Сумма</button></th><th scope="col" data-sort="fpd"><button type="button" class="table-sort">ФПД</button></th><th scope="col" data-sort="fs_number"><button type="button" class="table-sort">ЗН ФН</button></th><th scope="col" data-sort="kkm_factory_number"><button type="button" class="table-sort">ЗН ККТ</button></th><th scope="col" data-sort="fns_flc_status"><button type="button" class="table-sort">Статус ФНС</button></th><th scope="col" data-sort="inserted_at_sort"><button type="button" class="table-sort">Поступил в ОФД</button></th><th scope="col" data-sort="address"><button type="button" class="table-sort">Адрес</button></th>
+    </tr></thead><tbody id="rows"></tbody></table><div id="empty" class="empty"><span id="emptyText">Чтобы увидеть документы, выбери период и нажми «Запросить».</span><button id="restoreLastResultBtn" class="btn mini restore-result" type="button" style="display:none">Восстановить последний результат</button></div></div>
+    <div class="pager"><button id="firstPage" title="Первая страница" aria-label="Первая страница">Первая</button><button id="prevPage" title="Предыдущая страница" aria-label="Предыдущая страница">Пред.</button><span id="pageText">Страница 0 из 0</span><button id="nextPage" title="Следующая страница" aria-label="Следующая страница">След.</button><button id="lastPage" title="Последняя страница" aria-label="Последняя страница">Последняя</button><div class="page-size"><label for="pageSize">На странице</label> <select id="pageSize" class="select" style="width:92px;height:38px"><option>20</option><option selected>50</option><option>100</option><option>200</option><option value="all">1000</option></select></div></div>
   </div>
-</div>
+</main>
 
-<div id="keyModal" class="modal"><div class="modal-box" style="width:min(760px,96vw)"><div class="modal-title">API-ключ Первого ОФД <button class="close-x" title="Закрыть" aria-label="Закрыть" data-close="keyModal">×</button></div><div class="modal-body"><div id="keyList" class="key-list"></div><div class="key-add-grid"><div class="field"><label>Добавить новый API-ключ</label><div class="secret-wrap"><input id="newApiKey" class="input" type="password" autocomplete="off" placeholder="Вставьте API-ключ"><button id="toggleApiKey" class="secret-toggle" type="button" title="Показать / скрыть API-ключ" aria-label="Показать или скрыть API-ключ"><svg class="eye-on" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.8"/></svg><svg class="eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18"/><path d="M10.6 6.2A10.9 10.9 0 0 1 12 6c6 0 9.5 6 9.5 6a15.5 15.5 0 0 1-3.1 3.7"/><path d="M6.4 6.4C3.9 8.2 2.5 12 2.5 12s3.5 6 9.5 6c1.2 0 2.3-.2 3.3-.6"/></svg></button></div></div><button id="addApiKeyBtn" class="btn primary">Проверить и сохранить</button></div><div id="keyError" class="key-error"></div><div class="key-note">Ключ проверяется через Universal API и сохраняется только на этом компьютере. В Windows он хранится в зашифрованном виде через DPAPI.</div></div></div></div>
-<div id="detailsModal" class="modal"><div class="modal-box"><div class="modal-title"><div class="detail-title-wrap"><span>Фискальный документ</span><span id="detailTypeChip" class="detail-type-chip">ФД</span></div><div class="detail-title-actions"><button id="openDetailTab" class="btn mini detail-open-tab" type="button" title="Открыть этот ФД в отдельной вкладке"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M11 3h6v6"></path><path d="M17 3 9.5 10.5"></path><path d="M15 11.5V16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4.5"></path></svg><span>В новой вкладке</span></button><button class="close-x" title="Закрыть" aria-label="Закрыть" data-close="detailsModal">×</button></div></div><div class="modal-body"><div id="detailsGrid" class="details-grid"></div><details id="extraDetails" class="raw-details extra-details"><summary>Дополнительные данные ФД</summary><div id="extraDetailsGrid" class="details-grid"></div></details><details class="raw-details"><summary>Полный ответ API</summary><div class="raw-content"><div class="raw-actions"><button id="copyJson" class="btn mini">Копировать JSON</button></div><pre id="rawJson"></pre></div></details></div></div></div><div id="copyToast" class="copy-toast">Скопировано</div>
-<div id="failuresModal" class="modal"><div class="modal-box"><div class="modal-title">Непроверенные элементы <button class="close-x" title="Закрыть" aria-label="Закрыть" data-close="failuresModal">×</button></div><div class="modal-body"><div id="failureSummary" style="margin-bottom:10px"></div><div id="failureList" class="failure-list"></div></div></div></div>
+<div id="keyModal" class="modal" role="dialog" aria-modal="true" aria-label="API-ключ Первого ОФД" inert><div class="modal-box" style="width:min(760px,96vw)"><div class="modal-title">API-ключ Первого ОФД <button class="close-x" title="Закрыть" aria-label="Закрыть" data-close="keyModal">×</button></div><div class="modal-body"><div id="keyList" class="key-list"></div><div class="key-add-grid"><div class="field"><label for="newApiKey">Добавить новый API-ключ</label><div class="secret-wrap"><input id="newApiKey" class="input" type="password" autocomplete="off" placeholder="Вставьте API-ключ"><button id="toggleApiKey" class="secret-toggle" type="button" title="Показать / скрыть API-ключ" aria-label="Показать или скрыть API-ключ"><svg class="eye-on" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.8"/></svg><svg class="eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18"/><path d="M10.6 6.2A10.9 10.9 0 0 1 12 6c6 0 9.5 6 9.5 6a15.5 15.5 0 0 1-3.1 3.7"/><path d="M6.4 6.4C3.9 8.2 2.5 12 2.5 12s3.5 6 9.5 6c1.2 0 2.3-.2 3.3-.6"/></svg></button></div></div><button id="addApiKeyBtn" class="btn primary">Проверить и сохранить</button></div><div id="keyError" role="alert" class="key-error"></div><div class="key-note">Ключ проверяется через Universal API. Программа сохраняет его в профиле Windows и защищает средствами Windows (DPAPI).</div></div></div></div>
+<div id="detailsModal" class="modal" role="dialog" aria-modal="true" aria-label="Фискальный документ" inert><div class="modal-box"><div class="modal-title"><div class="detail-title-wrap"><span>Фискальный документ</span><span id="detailTypeChip" class="detail-type-chip">ФД</span></div><div class="detail-title-actions"><button id="openDetailTab" class="btn mini detail-open-tab" type="button" title="Открыть этот ФД в отдельной вкладке"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M11 3h6v6"></path><path d="M17 3 9.5 10.5"></path><path d="M15 11.5V16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4.5"></path></svg><span>В новой вкладке</span></button><button class="close-x" title="Закрыть" aria-label="Закрыть" data-close="detailsModal">×</button></div></div><div class="modal-body"><div id="detailsGrid" class="details-grid"></div><details id="extraDetails" class="raw-details extra-details"><summary>Дополнительные данные ФД</summary><div id="extraDetailsGrid" class="details-grid"></div></details><details class="raw-details"><summary>Полный ответ API</summary><div class="raw-content"><div class="raw-actions"><button id="copyJson" class="btn mini">Копировать JSON</button></div><pre id="rawJson"></pre></div></details></div></div></div><div id="copyToast" class="copy-toast">Скопировано</div>
+<div id="failuresModal" class="modal" role="dialog" aria-modal="true" aria-label="Непроверенные элементы" inert><div class="modal-box"><div class="modal-title">Непроверенные элементы <button class="close-x" title="Закрыть" aria-label="Закрыть" data-close="failuresModal">×</button></div><div class="modal-body"><div id="failureSummary" style="margin-bottom:10px"></div><div id="failureList" class="failure-list"></div></div></div></div>
 
-<div class="modal" id="loadSettingsModal">
+<div class="modal" id="loadSettingsModal" role="dialog" aria-modal="true" aria-label="Настройки" inert>
 <div class="modal-box" style="width:min(860px,97vw)">
-<div class="modal-title"><b>НАСТРОЙКИ</b><button class="close-x" data-close="loadSettingsModal" aria-label="Закрыть">×</button></div>
+<div class="modal-title"><b>Настройки</b><button class="close-x" data-close="loadSettingsModal" aria-label="Закрыть">×</button></div>
 <div class="modal-body">
 <section class="settings-section" id="settingsLoad"><h3>Нагрузка</h3>
 <p id="loadProfileName" class="csv-note"></p>
@@ -4122,7 +4378,7 @@ body{font-weight:400;font-synthesis:none}
 <p class="csv-note">Сохраняются текущий журнал и два предыдущих. Новый лимит применяется к ним сразу.</p>
 <button class="btn" type="submit" disabled>Сохранить лимит журнала</button><p id="logSettingsMessage" role="status" class="csv-note"></p></form></section>
 </div></div></div>
-<div id="csvImportModal" class="modal"><div class="modal-box" style="width:min(760px,96vw)"><div class="modal-title">Умный CSV-фильтр <button class="close-x" title="Закрыть" aria-label="Закрыть" data-close="csvImportModal">×</button></div><div class="modal-body">
+<div id="csvImportModal" class="modal" role="dialog" aria-modal="true" aria-label="Умный CSV-фильтр" inert><div class="modal-box" style="width:min(760px,96vw)"><div class="modal-title">Умный CSV-фильтр <button class="close-x" title="Закрыть" aria-label="Закрыть" data-close="csvImportModal">×</button></div><div class="modal-body">
 <p id="csvDestination" class="csv-note"></p>
 <p class="csv-note">Три колонки: type, completeness, data. Типы: РНМ, ЗН ККТ, ЗН ФН, ФД, ФПД, Смена, Название, Место установки, Адрес. Полнота: full / полное или partial / частичное. Разделитель колонок — ; или запятая; значения с разделителем заключай в кавычки. Ведущие нули сохраняются, значения не преобразуются в числа.</p>
 <div class="csv-controls"><input id="csvFile" type="file" accept=".csv,text/csv"><button id="csvApplyBtn" class="btn primary" type="button" disabled>Добавить условия</button></div>
@@ -4130,10 +4386,16 @@ body{font-weight:400;font-synthesis:none}
 </div></div></div>
 <script>
 const $=id=>document.getElementById(id);
+const LOCAL_API_TOKEN='__LOCAL_API_TOKEN__';
+function localFetch(path,init={}){
+  const headers=new Headers(init.headers);headers.set('X-OFD-Local-Token',LOCAL_API_TOKEN);
+  return fetch(path,{...init,headers,cache:'no-store'});
+}
 const TYPE_LABELS={registration:'Регистрация',reregistration:'Перерегистрация',close:'Закрытие ФН',ticket:'Кассовый чек',open_shift:'Открытие смены',close_shift:'Закрытие смены',receipt_correction:'Чек коррекции',bso:'БСО',bso_correction:'БСО коррекции'};
 const CORE_TYPES=new Set(['registration','reregistration','close']);
 const HEAVY_TYPES=new Set(['ticket','open_shift','close_shift','receipt_correction','bso','bso_correction']);
 let apiTerms=[],resultTerms=[],allRows=[],filteredRows=[],lastResponse=null,currentPage=1,sortState={key:'date_sort',dir:'desc'},statusTimer=null,currentRaw=null,currentDetailRow=null,currentDetailValues=[],requestedDetailOpened=false,keyState={active_id:null,profiles:[]},revealedKeys={};
+let keyRevealGeneration=0;
 let resultResetEpoch=0,filterResetEpoch=0,resultHidden=false,lastViewedDocument=null;
 let totalRows=0,filteredCount=0,filteredTypeCounts={},pageRowLimit=1000,effectivePageSize=50,localPageGeneration=0,localPageController=null,detailLoadGeneration=0,detailController=null,currentDetailStoreId=null;
 try{resultHidden=sessionStorage.getItem('ofdResultHidden')==='1'}catch(e){}
@@ -4233,13 +4495,13 @@ function applyLoadSettingsView(data){
   pageRowLimit=p.page_rows;configurePageSizeOptions();
 }
 async function openLoadSettings(field='all'){
-  $('loadSettingsModal').classList.add('show');$('loadSettingsMessage').textContent='Загрузка…';
+  showModal('loadSettingsModal');$('loadSettingsMessage').textContent='Загрузка…';
   clearInterval(historyRefreshTimer);refreshHistoryInfo();historyRefreshTimer=setInterval(refreshHistoryInfo,4000);
-  try{const response=await fetch('/api/load-settings');if(!response.ok)throw new Error('Не удалось загрузить настройки');applyLoadSettingsView(await response.json());$('loadSettingsMessage').textContent='';if(field!=='all')document.getElementById('load_'+field)?.focus()}catch(e){$('loadSettingsMessage').textContent=e.message}
+  try{const response=await localFetch('/api/load-settings');if(!response.ok)throw new Error('Не удалось загрузить настройки');applyLoadSettingsView(await response.json());$('loadSettingsMessage').textContent='';if(field!=='all')document.getElementById('load_'+field)?.focus()}catch(e){$('loadSettingsMessage').textContent=e.message}
 }
 async function saveLoadSettings(payload){
   $('loadSettingsMessage').textContent='Сохранение…';
-  try{const response=await fetch('/api/load-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const data=await response.json();if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'Проверь введённые значения');applyLoadSettingsView(data);$('loadSettingsMessage').textContent='Сохранено. Активный поиск продолжает работу с прежними настройками.'}catch(e){$('loadSettingsMessage').textContent=e.message}
+  try{const response=await localFetch('/api/load-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const data=await response.json();if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'Проверь введённые значения');applyLoadSettingsView(data);$('loadSettingsMessage').textContent='Сохранено. Активный поиск продолжает работу с прежними настройками.'}catch(e){$('loadSettingsMessage').textContent=e.message}
 }
 $('loadSettingsForm').onsubmit=e=>{e.preventDefault();const values={};for(const key of Object.keys(loadSettingsData.labels)){const value=$('load_'+key).value;values[key]=key==='storage_mode'?value:Number(value)}saveLoadSettings({values})};
 $('loadPresetApply').onclick=()=>saveLoadSettings({profile:$('loadPreset').value});
@@ -4256,17 +4518,17 @@ function applyHistoryInfo(data){
 let historyClearing=false,historyBusy=true;
 async function refreshHistoryInfo(){
   if(!$('loadSettingsModal').classList.contains('show'))return;
-  try{const response=await fetch('/api/history',{cache:'no-store'});const data=await response.json();if(!response.ok)throw new Error(data.detail||'Не удалось прочитать размер истории');applyHistoryInfo(data)}catch(e){$('historySettingsMessage').textContent=e.message;$('clearHistoryBtn').disabled=true}
+  try{const response=await localFetch('/api/history',{cache:'no-store'});const data=await response.json();if(!response.ok)throw new Error(data.detail||'Не удалось прочитать размер истории');applyHistoryInfo(data)}catch(e){$('historySettingsMessage').textContent=e.message;$('clearHistoryBtn').disabled=true}
 }
 $('clearHistoryBtn').onclick=async()=>{
   if(historyClearing||!confirm('Удалить все результаты запросов?\n\nТекущий результат тоже будет удалён. Активный запрос будет остановлен. Восстановить удалённые результаты нельзя.'))return;
   historyClearing=true;$('clearHistoryBtn').disabled=true;$('historySettingsMessage').textContent='Удаление истории…';
-  try{const response=await fetch('/api/history/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmed:true})});const data=await response.json();if(!response.ok)throw new Error(data.detail||'Не удалось очистить историю');applyHistoryInfo(data);$('historySettingsMessage').textContent=data.message}catch(e){$('historySettingsMessage').textContent=e.message}finally{historyClearing=false;$('clearHistoryBtn').disabled=historyBusy}
+  try{const response=await localFetch('/api/history/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmed:true})});const data=await response.json();if(!response.ok)throw new Error(data.detail||'Не удалось очистить историю');applyHistoryInfo(data);$('historySettingsMessage').textContent=data.message}catch(e){$('historySettingsMessage').textContent=e.message}finally{historyClearing=false;$('clearHistoryBtn').disabled=historyBusy}
 };
 $('settingsBtn').onclick=()=>openLoadSettings();
 $('logSettingsForm').onsubmit=async e=>{
   e.preventDefault();$('logSettingsMessage').textContent='Сохранение…';
-  try{const response=await fetch('/api/load-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({log_limit_mb:Number($('logLimitMb').value)})});const data=await response.json();if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'Проверь значение лимита');loadSettingsData.log_limit_mb=data.log_limit_mb;$('logLimitMb').value=String(data.log_limit_mb);$('logSettingsMessage').textContent='Лимит журнала сохранён.'}catch(e){$('logSettingsMessage').textContent=e.message}
+  try{const response=await localFetch('/api/load-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({log_limit_mb:Number($('logLimitMb').value)})});const data=await response.json();if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'Проверь значение лимита');loadSettingsData.log_limit_mb=data.log_limit_mb;$('logLimitMb').value=String(data.log_limit_mb);$('logSettingsMessage').textContent='Лимит журнала сохранён.'}catch(e){$('logSettingsMessage').textContent=e.message}
 };
 function refreshCsvApply(){$('csvApplyBtn').disabled=!csvPreview?.conditions.length||!csvTargetPanel}
 async function readCsvFile(){
@@ -4329,22 +4591,23 @@ function renderKeys(){
   $('apiKeyBtn').classList.toggle('active',!!active);
 }
 async function loadKeys(openIfMissing=false){
-  try{keyState=await fetch('/api/keys').then(r=>r.json());renderKeys();if(openIfMissing&&!(keyState.profiles||[]).some(p=>p.active))$('keyModal').classList.add('show')}catch(e){}
+  try{keyState=await localFetch('/api/keys').then(r=>r.json());renderKeys();if(openIfMissing&&!(keyState.profiles||[]).some(p=>p.active))showModal('keyModal')}catch(e){}
 }
 async function toggleRevealKey(id){
   if(revealedKeys[id]){delete revealedKeys[id];renderKeys();return}
-  try{const res=await fetch('/api/keys/'+encodeURIComponent(id)+'/reveal');const data=await res.json();if(!res.ok)throw new Error(data.detail||'Не удалось показать ключ');revealedKeys[id]=data.api_key||'';renderKeys();setTimeout(()=>{if(revealedKeys[id]){delete revealedKeys[id];renderKeys()}},30000)}
+  const generation=keyRevealGeneration;
+  try{const res=await localFetch('/api/keys/'+encodeURIComponent(id)+'/reveal');const data=await res.json();if(!res.ok)throw new Error(data.detail||'Не удалось показать ключ');if(generation!==keyRevealGeneration||!$('keyModal').classList.contains('show'))return;revealedKeys[id]=data.api_key||'';renderKeys();setTimeout(()=>{if(generation===keyRevealGeneration&&revealedKeys[id]){delete revealedKeys[id];renderKeys()}},30000)}
   catch(e){alert(e.message)}
 }
 async function addApiKey(){
   const key=$('newApiKey').value.trim(),err=$('keyError');err.classList.remove('show');if(!key){err.textContent='Вставьте API-ключ';err.classList.add('show');return}
   $('addApiKeyBtn').disabled=true;$('addApiKeyBtn').textContent='Проверяю…';
-  try{const res=await fetch('/api/keys/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({api_key:key})});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Не удалось сохранить ключ');keyState=data;$('newApiKey').value='';$('newApiKey').type='password';$('toggleApiKey').classList.remove('visible');renderKeys();closeModal('keyModal')}
+  try{const res=await localFetch('/api/keys/add',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({api_key:key})});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Не удалось сохранить ключ');keyState=data;$('newApiKey').value='';$('newApiKey').type='password';$('toggleApiKey').classList.remove('visible');renderKeys();closeModal('keyModal')}
   catch(e){err.textContent=e.message;err.classList.add('show')}
   finally{$('addApiKeyBtn').disabled=false;$('addApiKeyBtn').textContent='Проверить и сохранить'}
 }
-async function selectKey(id){const res=await fetch('/api/keys/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({profile_id:id})});const data=await res.json();if(!res.ok){alert(data.detail||'Не удалось выбрать ключ');return}keyState=data;renderKeys();closeModal('keyModal')}
-async function deleteKey(id){if(!confirm('Удалить сохранённый API-ключ с этого компьютера?'))return;const res=await fetch('/api/keys/'+encodeURIComponent(id),{method:'DELETE'});keyState=await res.json();renderKeys()}
+async function selectKey(id){const res=await localFetch('/api/keys/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({profile_id:id})});const data=await res.json();if(!res.ok){alert(data.detail||'Не удалось выбрать ключ');return}keyState=data;renderKeys();closeModal('keyModal')}
+async function deleteKey(id){if(!confirm('Удалить сохранённый API-ключ с этого компьютера?'))return;const res=await localFetch('/api/keys/'+encodeURIComponent(id),{method:'DELETE'});keyState=await res.json();renderKeys()}
 function hasActiveKey(){return (keyState.profiles||[]).some(p=>p.active)}
 function selected(selector){return [...document.querySelectorAll(selector)].filter(x=>x.checked).map(x=>x.value)}
 function configurePageSizeOptions(){
@@ -4353,7 +4616,7 @@ function configurePageSizeOptions(){
 }
 function pageSizeValue(){const raw=$('pageSize').value;return Math.min(raw==='all'?pageRowLimit:Number(raw),pageRowLimit)}
 function setChecks(selector,mode){document.querySelectorAll(selector).forEach(x=>x.checked=mode==='all'||(mode==='core'&&CORE_TYPES.has(x.value)));if(selector==='.apiDocType')updateApiSummary()}
-function toggleAdvanced(panelId,btnId){const p=$(panelId),b=$(btnId);p.classList.toggle('open');b.classList.toggle('open',p.classList.contains('open'))}
+function toggleAdvanced(panelId,btnId){const p=$(panelId),b=$(btnId),open=p.classList.toggle('open');b.classList.toggle('open',open);b.setAttribute('aria-expanded',String(open))}
 function renderTokens(kind){
   const terms=kind==='api'?apiTerms:resultTerms,conditions=kind==='api'?apiConditions:resultConditions,box=$(kind==='api'?'apiTokens':'resultTokens');
   const chip=(text,index,typed)=>'<div class="token"><span title="'+esc(text)+'">'+esc(text)+'</span><button data-kind="'+kind+'" data-typed="'+typed+'" data-index="'+index+'" title="Удалить">×</button></div>';
@@ -4371,13 +4634,13 @@ function apiPayload(){return{date_from:$('dateFrom').value,date_to:$('dateTo').v
 function apiIsTargeted(p){return p.rnm||p.kkt_factory_number||p.fs_number||p.internal_name||p.retail_place||p.address||(!(p.query_conditions||[]).some(c=>DOCUMENT_QUERY_TYPES.has(c.type))&&(p.query_terms.length||(p.query_conditions||[]).length))}
 function setBusyUi(busy){$('searchBtn').disabled=busy;$('retryBtn').disabled=busy;$('stopSearchBtn').disabled=!busy;if(busy)$('statusbar').classList.add('show')}
 async function fetchSession(){
-  const res=await fetch('/api/session',{cache:'no-store'});if(!res.ok)throw new Error('Не удалось получить состояние запроса');
+  const res=await localFetch('/api/session',{cache:'no-store'});if(!res.ok)throw new Error('Не удалось получить состояние запроса');
   const data=await res.json();applyHistoryRevision(data.status?.history_revision);pageRowLimit=data.load_profile?.page_rows||1000;
   configurePageSizeOptions();
   return data;
 }
 function applyRequestToUi(p){if(!p)return;if(p.date_from)$('dateFrom').value=p.date_from;if(p.date_to)$('dateTo').value=p.date_to;$('timeFrom').value=p.time_from||'00:00';$('timeTo').value=p.time_to||'23:59';apiTerms=Array.isArray(p.query_terms)?[...p.query_terms]:[];apiConditions=Array.isArray(p.query_conditions)?p.query_conditions.map(c=>({...c})):[];renderTokens('api');$('qRnm').value=p.rnm||'';$('qKkt').value=p.kkt_factory_number||'';$('qFn').value=p.fs_number||'';$('qInternal').value=p.internal_name||'';$('qRetail').value=p.retail_place||'';$('qAddress').value=p.address||'';$('qShift').value=p.shift_num||'';$('qRefresh').checked=!!p.refresh_kkt;const types=new Set(p.document_types||[]);document.querySelectorAll('.apiDocType').forEach(x=>x.checked=types.has(x.value));const statuses=new Set(p.irkkt_statuses||[]);document.querySelectorAll('.apiStatus').forEach(x=>x.checked=statuses.has(x.value));updateApiSummary()}
-async function pollStatus(){try{const s=await fetch('/api/status',{cache:'no-store'}).then(r=>r.json());applyHistoryRevision(s.history_revision);if(s.running&&s.found>=100000&&!resultHidden)$('memoryWarning').style.display='block';const pct=s.total?Math.min(100,Math.round(s.done/s.total*100)):0;$('progressBar').style.width=pct+'%';$('statusText').textContent=`${s.stage}: ${s.done}/${s.total} • найдено ${s.found} • неудачных ${s.errors}`+(s.message?' • '+s.message:'');return s}catch(e){return null}}
+async function pollStatus(){try{const s=await localFetch('/api/status',{cache:'no-store'}).then(r=>r.json());applyHistoryRevision(s.history_revision);if(s.running&&s.found>=100000&&!resultHidden)$('memoryWarning').style.display='block';const pct=s.total?Math.min(100,Math.round(s.done/s.total*100)):0;$('progressBar').style.transform='scaleX('+(pct/100)+')';$('statusText').textContent=`${s.stage}: ${s.done}/${s.total} • найдено ${s.found} • неудачных ${s.errors}`+(s.message?' • '+s.message:'');return s}catch(e){return null}}
 async function watchSearch(resetLocalOnFinish=true,{resultEpoch=resultResetEpoch,filtersEpoch=filterResetEpoch,reveal=false}={}){
   if(statusTimer)clearInterval(statusTimer);setBusyUi(true);let finishing=false,polling=false;
   const tick=async()=>{
@@ -4398,8 +4661,8 @@ async function watchSearch(resetLocalOnFinish=true,{resultEpoch=resultResetEpoch
   };
   statusTimer=setInterval(tick,650);await tick();
 }
-async function doSearch(){if(!hasActiveKey()){$('keyModal').classList.add('show');return}const p=apiPayload();if(!p.date_from||!p.date_to){alert('Укажи обе даты');return}if(!p.document_types.length){alert('Выбери хотя бы один тип документа');return}if(p.document_types.some(x=>HEAVY_TYPES.has(x))&&!apiIsTargeted(p)){if(!confirm('Выбраны кассовые чеки/смены по всему парку. Объём данных может быть очень большим. Продолжить?'))return}if(p.query_conditions.some(c=>DOCUMENT_QUERY_TYPES.has(c.type))&&!confirm('Условия ФД, ФПД или смены проверяются после загрузки документов: Universal API не позволяет найти их по каталогу ККТ. Без расширенного отбора ККТ запрос охватит весь парк и может быть объёмным. Продолжить?'))return;const watchOptions={resultEpoch:resultResetEpoch,filtersEpoch:filterResetEpoch,reveal:true};setBusyUi(true);$('statusText').textContent='Запуск…';$('progressBar').style.width='0%';try{const res=await fetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Ошибка поиска');await watchSearch(true,watchOptions)}catch(e){setBusyUi(false);$('statusbar').classList.remove('show');alert(e.message)}}
-async function stopSearch(){const btn=$('stopSearchBtn');btn.disabled=true;$('statusText').textContent='Останавливаю запрос…';try{const res=await fetch('/api/stop-search',{method:'POST'});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Не удалось остановить запрос');if(!data.stopping)$('statusText').textContent=data.message||'Активного запроса нет'}catch(e){btn.disabled=false;alert(e.message)}}
+async function doSearch(){if(!hasActiveKey()){showModal('keyModal');return}const p=apiPayload();if(!p.date_from||!p.date_to){alert('Укажи обе даты');return}if(!p.document_types.length){alert('Выбери хотя бы один тип документа');return}if(p.document_types.some(x=>HEAVY_TYPES.has(x))&&!apiIsTargeted(p)){if(!confirm('Выбраны кассовые чеки/смены по всему парку. Объём данных может быть очень большим. Продолжить?'))return}if(p.query_conditions.some(c=>DOCUMENT_QUERY_TYPES.has(c.type))&&!confirm('Условия ФД, ФПД или смены проверяются после загрузки документов: Universal API не позволяет найти их по каталогу ККТ. Без расширенного отбора ККТ запрос охватит весь парк и может быть объёмным. Продолжить?'))return;const watchOptions={resultEpoch:resultResetEpoch,filtersEpoch:filterResetEpoch,reveal:true};setBusyUi(true);$('statusText').textContent='Запуск…';$('progressBar').style.transform='scaleX(0)';try{const res=await localFetch('/api/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Ошибка поиска');await watchSearch(true,watchOptions)}catch(e){setBusyUi(false);$('statusbar').classList.remove('show');alert(e.message)}}
+async function stopSearch(){const btn=$('stopSearchBtn');btn.disabled=true;$('statusText').textContent='Останавливаю запрос…';try{const res=await localFetch('/api/stop-search',{method:'POST'});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Не удалось остановить запрос');if(!data.stopping)$('statusText').textContent=data.message||'Активного запроса нет'}catch(e){btn.disabled=false;alert(e.message)}}
 async function restoreSession(){
   const resultEpoch=resultResetEpoch,filtersEpoch=filterResetEpoch;
   try{
@@ -4435,7 +4698,7 @@ async function loadLocalPage(){
   const storeId=lastResponse.store_id,controller=new AbortController();localPageController=controller;
   $('applyResultBtn').disabled=true;$('resultFilterSummary').textContent='Обработка локальных фильтров…';
   try{
-    const res=await fetch('/api/result-page',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(localFilterPayload()),signal:controller.signal});
+    const res=await localFetch('/api/result-page',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(localFilterPayload()),signal:controller.signal});
     const data=await res.json();if(!res.ok)throw new Error(data.detail||'Не удалось применить локальные фильтры');
     if(generation!==localPageGeneration||resultHidden||lastResponse?.store_id!==storeId)return;
     allRows=filteredRows=data.rows||[];filteredCount=data.filtered_count||0;filteredTypeCounts=data.type_counts||{};currentPage=data.page;effectivePageSize=data.page_size;
@@ -4445,7 +4708,8 @@ async function loadLocalPage(){
 }
 function updateResultSummary(){const parts=[];if(resultTerms.length+resultConditions.length)parts.push(`условий поиска: ${resultTerms.length+resultConditions.length}`);const types=selected('.resultDocType');if(types.length<document.querySelectorAll('.resultDocType').length)parts.push(`типов: ${types.length}`);['rRnm','rKkt','rFn','rFd','rFpd','rShift','rInternal','rRetail','rAddress','rStatus'].forEach(id=>{if($(id).value.trim())parts.push($(id).previousElementSibling?.textContent||id)});$('resultFilterSummary').textContent=parts.length?parts.join(' • '):'Показываются все загруженные документы'}
 function updateStats(){const data=lastResponse||{},c=data.completeness||{};$('sLoaded').textContent=totalRows;$('sShown').textContent=filteredCount;$('sKkt').textContent=data.kkm_count??'—';$('sMatchedKkt').textContent=data.matched_kkm_count??'—';$('sChecked').textContent=`${c.successful_queries??0}/${c.planned_queries??0}`;$('sFailed').textContent=c.failed_queries??'—';$('sUncertain').textContent=data.uncertain_candidate_count??'—';$('sTime').textContent=(data.elapsed_seconds??'—')+' сек';$('typeSummary').innerHTML=Object.entries(filteredTypeCounts).map(([k,v])=>`<span class="type-pill" style="${typeStyle(k)}">${esc(TYPE_LABELS[k]||'Неизвестный тип')}: <b>${v}</b></span>`).join('')}
-function render(){const body=$('rows'),empty=$('empty'),size=effectivePageSize,pages=Math.max(1,Math.ceil(filteredCount/size));if(currentPage>pages)currentPage=pages;const items=filteredRows;body.innerHTML=items.map((r,i)=>`<tr data-index="${i}"${lastViewedDocument&&viewedDocumentKey(r)===lastViewedDocument?' class="last-viewed" title="Последний просмотренный документ"':''}><td>${esc(r.date)}</td><td>${esc(r.kkm_internal_name)}</td><td>${esc(r.kkm_reg_id)}</td><td><span class="type ${esc(r.document_key)}" style="${typeStyle(r.document_key)}">${esc(r.type)}</span></td><td>${esc(r.shift)}</td><td>${esc(r.fd)}</td><td>${r.amount==null?'—':esc(r.amount)}</td><td>${esc(r.fpd)}</td><td>${esc(r.fs_number)}</td><td>${esc(r.kkm_factory_number)}</td><td>${esc(r.fns_flc_status??r.fns_status)}</td><td>${esc(r.inserted_at)}</td><td>${esc(r.address)}</td></tr>`).join('');[...body.querySelectorAll('tr')].forEach(tr=>tr.onclick=()=>showDetails(filteredRows[Number(tr.dataset.index)]));empty.style.display=filteredCount?'none':'block';$('emptyText').textContent=totalRows?'По текущим локальным фильтрам ничего не найдено.':resultHidden?'Результат сброшен. Сохранённый поиск можно восстановить.':'Сначала выполни запрос в Первый ОФД.';$('restoreLastResultBtn').style.display=resultHidden&&!totalRows?'inline-flex':'none';$('tableInfo').textContent=`Показано ${filteredCount} из ${totalRows} документов`;$('pageText').textContent=`Страница ${filteredCount?currentPage:0} из ${filteredCount?pages:0}`;$('firstPage').disabled=$('prevPage').disabled=currentPage<=1;$('nextPage').disabled=$('lastPage').disabled=currentPage>=pages||!filteredCount}
+function render(){updateSortA11y();const body=$('rows'),empty=$('empty'),size=effectivePageSize,pages=Math.max(1,Math.ceil(filteredCount/size));if(currentPage>pages)currentPage=pages;const items=filteredRows;body.innerHTML=items.map((r,i)=>`<tr data-index="${i}"${lastViewedDocument&&viewedDocumentKey(r)===lastViewedDocument?' class="last-viewed" title="Последний просмотренный документ"':''}><td><button class="table-open" type="button" aria-label="Открыть документ ${esc(r.fd||r.type)}">${esc(r.date||'Открыть ФД')}</button></td><td>${esc(r.kkm_internal_name)}</td><td>${esc(r.kkm_reg_id)}</td><td><span class="type ${esc(r.document_key)}" style="${typeStyle(r.document_key)}">${esc(r.type)}</span></td><td>${esc(r.shift)}</td><td>${esc(r.fd)}</td><td>${r.amount==null?'—':esc(r.amount)}</td><td>${esc(r.fpd)}</td><td>${esc(r.fs_number)}</td><td>${esc(r.kkm_factory_number)}</td><td>${esc(r.fns_flc_status??r.fns_status)}</td><td>${esc(r.inserted_at)}</td><td>${esc(r.address)}</td></tr>`).join('');[...body.querySelectorAll('tr')].forEach(tr=>tr.onclick=()=>showDetails(filteredRows[Number(tr.dataset.index)]));empty.style.display=filteredCount?'none':'block';$('emptyText').textContent=totalRows?'По текущим локальным фильтрам ничего не найдено.':resultHidden?'Результат сброшен. Сохранённый поиск можно восстановить.':'Чтобы увидеть документы, выбери период и нажми «Запросить».';$('restoreLastResultBtn').style.display=resultHidden&&!totalRows?'inline-flex':'none';$('tableInfo').textContent=`Показано ${filteredCount} из ${totalRows} документов`;$('csvBtn').disabled=$('jsonBtn').disabled=!filteredCount;$('pageText').textContent=`Страница ${filteredCount?currentPage:0} из ${filteredCount?pages:0}`;$('firstPage').disabled=$('prevPage').disabled=currentPage<=1;$('nextPage').disabled=$('lastPage').disabled=currentPage>=pages||!filteredCount}
+function updateSortA11y(){document.querySelectorAll('th[data-sort]').forEach(th=>{th.removeAttribute('aria-sort');if(th.dataset.sort===sortState.key)th.setAttribute('aria-sort',sortState.dir==='asc'?'ascending':'descending')})}
 function splitDisplayDateTime(value){const s=String(value??'').trim();const m=s.match(/^(\d{2}\.\d{2}\.\d{4})(?:\s+(\d{2}:\d{2}))?$/);return m?{date:m[1],time:m[2]||''}:null}
 function hasDetailValue(value){return value!=null&&(typeof value!=='string'||value.trim()!=='')&&(!Array.isArray(value)||value.length>0)&&(typeof value!=='object'||Object.keys(value).length>0)}
 function displayDetailValue(value){return typeof value==='boolean'?(value?'Да':'Нет'):typeof value==='object'?JSON.stringify(value):String(value)}
@@ -4538,7 +4802,7 @@ async function showDetails(row){
   try{
     if(!row.raw){
       const params=new URLSearchParams({store_id:storeId});if(row._docKey)params.set('doc',row._docKey);else params.set('row_id',String(row.row_id));
-      const res=await fetch('/api/document?'+params,{cache:'no-store',signal:controller.signal});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Не удалось открыть ФД');row=data;
+      const res=await localFetch('/api/document?'+params,{cache:'no-store',signal:controller.signal});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Не удалось открыть ФД');row=data;
     }
     if(generation!==detailLoadGeneration||epoch!==resultResetEpoch||resultHidden)return;
     currentDetailStoreId=storeId;renderDetails(row);lastViewedDocument=viewedDocumentKey(row,storeId);render();return true;
@@ -4600,26 +4864,54 @@ function renderDetails(r){
   $('rawJson').textContent='';
   $('extraDetails').open=false;
   const rawDetails=document.querySelector('#detailsModal .raw-details:not(.extra-details)');if(rawDetails)rawDetails.open=false;
-  modal.classList.add('show');
+  showModal('detailsModal');
+}
+const modalStack=[];
+const modalReturnFocus=new Map();
+const modalControls='button:not(:disabled),input:not(:disabled),select:not(:disabled),a[href],summary,[tabindex="0"]';
+function syncModals(){
+  const current=modalStack.at(-1);
+  document.body.classList.toggle('modal-open',!!current);
+  document.querySelectorAll('body > header,body > main').forEach(el=>el.inert=!!current);
+  document.querySelectorAll('.modal').forEach(el=>el.inert=el!==current);
+}
+function showModal(id){
+  const modal=$(id);if(modal.classList.contains('show'))return;
+  modalReturnFocus.set(id,document.activeElement);
+  modalStack.push(modal);modal.classList.add('show');syncModals();
+  (id==='keyModal'?$('newApiKey'):modal.querySelector('.close-x'))?.focus();
 }
 function closeModal(id){
-  $(id).classList.remove('show');
+  const modal=$(id),index=modalStack.indexOf(modal),wasTop=modal===modalStack.at(-1);
+  if(index!==-1)modalStack.splice(index,1);
+  modal.classList.remove('show');
+  if(index!==-1){
+    const trigger=modalReturnFocus.get(id);modalReturnFocus.delete(id);syncModals();
+    if(wasTop){
+      if(trigger?.matches(modalControls)&&trigger.isConnected&&trigger.getClientRects().length&&!trigger.closest('[inert]'))trigger.focus();
+      else if(modalStack.length)modalStack.at(-1).querySelector('.close-x')?.focus();
+      else if(id==='detailsModal')(document.querySelector('#rows .last-viewed .table-open')||$('applyResultBtn')).focus();
+      else $(id==='keyModal'?'apiKeyBtn':'settingsBtn').focus();
+    }
+  }
   if(id==='loadSettingsModal'){clearInterval(historyRefreshTimer);historyRefreshTimer=null;}
   if(id==='detailsModal'){detailLoadGeneration++;detailController?.abort();detailController=null;currentDetailStoreId=null;currentRaw=null;currentDetailRow=null;currentDetailValues=[];$('rawJson').textContent='';$('detailsGrid').innerHTML='';$('extraDetailsGrid').innerHTML=''}
   if(id==='csvImportModal'){csvReadGeneration++;csvPreview=null;csvTargetPanel='';$('csvFile').value='';$('csvReport').textContent=''}
-  if(id==='keyModal'){revealedKeys={};$('newApiKey').value='';$('newApiKey').type='password';$('toggleApiKey').classList.remove('visible');renderKeys()}
+  if(id==='keyModal'){keyRevealGeneration++;revealedKeys={};$('newApiKey').value='';$('newApiKey').type='password';$('toggleApiKey').classList.remove('visible');renderKeys()}
 }
 function showCopyToast(text='Скопировано'){const t=$('copyToast');t.textContent=text;t.classList.add('show');clearTimeout(showCopyToast.timer);showCopyToast.timer=setTimeout(()=>t.classList.remove('show'),900)}
 async function copyText(text){try{await navigator.clipboard.writeText(String(text??''));return true}catch(e){try{const ta=document.createElement('textarea');ta.value=String(text??'');ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();const ok=document.execCommand('copy');ta.remove();return ok}catch(_){return false}}}
-async function retryFailed(){if(!lastResponse)return;const watchOptions={resultEpoch:resultResetEpoch,filtersEpoch:filterResetEpoch,reveal:true};setBusyUi(true);$('statusText').textContent='Запускаю повтор…';try{const res=await fetch('/api/retry-failed',{method:'POST'});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Ошибка повторного запроса');await watchSearch(false,watchOptions)}catch(e){setBusyUi(false);$('statusbar').classList.remove('show');alert(e.message)}}
-function showFailures(){if(!lastResponse)return;const c=lastResponse.completeness||{},failed=lastResponse.failed_queries||[],catalog=lastResponse.catalog_failures||[];$('failureSummary').textContent=`Не проверено документных запросов: ${c.failed_queries||0}. Не загружено мест установки: ${c.catalog_failed_places||0}.`;const parts=[];failed.forEach(x=>parts.push(`<div class="failure-row"><b>${esc((x.types||[]).join(', '))}</b><br><code>РНМ ${esc(x.rnm)} • ФН ${esc(x.fs_number)}</code><br><span class="muted">${esc(x.error)}</span></div>`));catalog.forEach(x=>parts.push(`<div class="failure-row"><b>Место установки ${esc(x.title||x.retailPlaceId)}</b><br><code>ID ${esc(x.retailPlaceId)}</code><br><span class="muted">${esc(x.error)}</span></div>`));$('failureList').innerHTML=parts.join('')||'<div class="failure-row">Непроверенных элементов нет.</div>';$('failuresModal').classList.add('show')}
+async function retryFailed(){if(!lastResponse)return;const watchOptions={resultEpoch:resultResetEpoch,filtersEpoch:filterResetEpoch,reveal:true};setBusyUi(true);$('statusText').textContent='Запускаю повтор…';try{const res=await localFetch('/api/retry-failed',{method:'POST'});const data=await res.json();if(!res.ok)throw new Error(data.detail||'Ошибка повторного запроса');await watchSearch(false,watchOptions)}catch(e){setBusyUi(false);$('statusbar').classList.remove('show');alert(e.message)}}
+function showFailures(){if(!lastResponse)return;const c=lastResponse.completeness||{},failed=lastResponse.failed_queries||[],catalog=lastResponse.catalog_failures||[];$('failureSummary').textContent=`Не проверено документных запросов: ${c.failed_queries||0}. Не загружено мест установки: ${c.catalog_failed_places||0}.`;const parts=[];failed.forEach(x=>parts.push(`<div class="failure-row"><b>${esc((x.types||[]).join(', '))}</b><br><code>РНМ ${esc(x.rnm)} • ФН ${esc(x.fs_number)}</code><br><span class="muted">${esc(x.error)}</span></div>`));catalog.forEach(x=>parts.push(`<div class="failure-row"><b>Место установки ${esc(x.title||x.retailPlaceId)}</b><br><code>ID ${esc(x.retailPlaceId)}</code><br><span class="muted">${esc(x.error)}</span></div>`));$('failureList').innerHTML=parts.join('')||'<div class="failure-row">Непроверенных элементов нет.</div>';showModal('failuresModal')}
 function downloadResult(format){
   if(!filteredCount||!lastResponse?.store_id){alert('Нет данных для выгрузки');return}
   let frame=$('exportFrame');if(!frame){frame=document.createElement('iframe');frame.id='exportFrame';frame.name='ofdExport';frame.style.display='none';document.body.appendChild(frame);
     frame.onload=()=>{try{const text=frame.contentDocument?.body?.textContent||'';if(text.startsWith('{')){const error=JSON.parse(text);if(error.detail)alert(error.detail)}}catch(e){}};
   }
   const form=document.createElement('form');form.method='POST';form.action='/api/export.'+format;form.target='ofdExport';form.acceptCharset='UTF-8';form.style.display='none';
-  const input=document.createElement('input');input.type='hidden';input.name='filters';input.value=JSON.stringify(localFilterPayload());form.appendChild(input);document.body.appendChild(form);form.submit();form.remove();
+  const input=document.createElement('input');input.type='hidden';input.name='filters';input.value=JSON.stringify(localFilterPayload());form.appendChild(input);
+  const token=document.createElement('input');token.type='hidden';token.name='local_token';token.value=LOCAL_API_TOKEN;form.appendChild(token);
+  document.body.appendChild(form);form.submit();form.remove();
 }
 function downloadCSV(){downloadResult('csv')}
 function downloadJSON(){downloadResult('json')}
@@ -4656,8 +4948,17 @@ function applyHistoryRevision(revision){
 setInterval(async()=>{
   if(historySyncRunning||statusTimer||!lastResponse||document.hidden)return;
   historySyncRunning=true;
-  try{const response=await fetch('/api/status',{cache:'no-store'});if(response.ok)applyHistoryRevision((await response.json()).history_revision)}catch(e){console.debug('Синхронизация истории отложена',e)}finally{historySyncRunning=false}
+  try{const response=await localFetch('/api/status',{cache:'no-store'});if(response.ok)applyHistoryRevision((await response.json()).history_revision)}catch(e){console.debug('Синхронизация истории отложена',e)}finally{historySyncRunning=false}
 },2000);
+document.addEventListener('keydown',e=>{
+  const modal=modalStack.at(-1);if(!modal)return;
+  if(e.key==='Escape'){e.preventDefault();closeModal(modal.id);return}
+  if(e.key!=='Tab')return;
+  const controls=[...modal.querySelectorAll(modalControls)].filter(el=>el.getClientRects().length&&!el.matches(':disabled'));
+  const first=controls[0],last=controls.at(-1);if(!first)return;
+  if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus()}
+  else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus()}
+});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&lastResponse)pollStatus()});
 function resetEverything(){if(!confirm('Сбросить фильтры и результат?'))return;resetAllFilters();resetLoadedResult()}
 function openCsvFilter(target){
@@ -4665,13 +4966,13 @@ function openCsvFilter(target){
   csvReadGeneration++;csvPreview=null;csvTargetPanel=target;$('csvFile').value='';
   $('csvDestination').textContent=target==='api'?'Условия будут добавлены в фильтр запроса к API.':'Условия будут добавлены в фильтр по найденному.';
   showCsvReport('Выбери CSV-файл. Импорт не запускает запрос к ОФД.');
-  refreshCsvApply();$('csvImportModal').classList.add('show');
+  refreshCsvApply();showModal('csvImportModal');
 }
 function initDates(){const now=new Date(),localNow=new Date(now.getTime()-now.getTimezoneOffset()*60000),today=localNow.toISOString().slice(0,10),first=`${today.slice(0,8)}01`;$('dateFrom').value=first;$('dateTo').value=today;$('rDateFrom').value=first;$('rDateTo').value=today}
 
 async function checkVersion(attempt=0){
   try{
-    const res=await fetch('/api/update-check',{cache:'no-store'});if(!res.ok)return;const data=await res.json(),button=$('versionBtn');
+    const res=await localFetch('/api/update-check',{cache:'no-store'});if(!res.ok)return;const data=await res.json(),button=$('versionBtn');
     button.classList.toggle('update-available',!!data.available);$('versionAlert').style.display=data.available?'inline':'none';button.dataset.tip=data.available?'Доступна новая версия':'Открыть GitHub';
     if(data.checking&&attempt<10)setTimeout(()=>checkVersion(attempt+1),1000);
   }catch(e){}
@@ -4683,10 +4984,10 @@ document.querySelectorAll('[data-csv-target]').forEach(button=>button.onclick=()
 $('resetAllFiltersBtn').onclick=resetAllFilters;$('resetEverythingBtn').onclick=resetEverything;$('resetLoadedResultBtn').onclick=resetLoadedResult;$('restoreLastResultBtn').onclick=restoreLastResult;
 $('csvFile').onchange=readCsvFile;$('csvApplyBtn').onclick=importCsvConditions;
 $('detailsModal').addEventListener('keydown',e=>{const target=e.target.closest('[data-copy-index]');if(target&&(e.key==='Enter'||e.key===' ')){e.preventDefault();target.click()}});
-$('stopSearchBtn').onclick=stopSearch;$('detailsModal').addEventListener('click',async e=>{const target=e.target.closest('[data-copy-index]');if(!target)return;const i=Number(target.dataset.copyIndex),ok=await copyText(currentDetailValues[i]??'');if(ok){target.classList.add('copied');showCopyToast();setTimeout(()=>target.classList.remove('copied'),850)}else{showCopyToast('Не удалось скопировать')}});$('openDetailTab').onclick=openCurrentDetailInNewTab;$('apiAdvancedBtn').onclick=()=>toggleAdvanced('apiAdvanced','apiAdvancedBtn');$('resultAdvancedBtn').onclick=()=>toggleAdvanced('resultAdvanced','resultAdvancedBtn');$('searchBtn').onclick=doSearch;$('applyResultBtn').onclick=applyClientFilters;$('retryBtn').onclick=retryFailed;$('catalogRetryBtn').onclick=()=>{$('qRefresh').checked=true;doSearch()};$('failedDetailsBtn').onclick=showFailures;$('csvBtn').onclick=downloadCSV;$('jsonBtn').onclick=downloadJSON;$('apiCoreTypes').onclick=()=>setChecks('.apiDocType','core');$('apiAllTypes').onclick=()=>setChecks('.apiDocType','all');$('apiNoTypes').onclick=()=>setChecks('.apiDocType','none');$('resultCoreTypes').onclick=()=>{setChecks('.resultDocType','core');applyClientFilters()};$('resultAllTypes').onclick=()=>{document.querySelectorAll('.resultDocType').forEach(x=>x.checked=true);applyClientFilters()};$('resultNoTypes').onclick=()=>{document.querySelectorAll('.resultDocType').forEach(x=>x.checked=false);applyClientFilters()};$('resetResultFilters').onclick=resetLocal;$('pageSize').onchange=()=>{currentPage=1;loadLocalPage()};$('firstPage').onclick=()=>{currentPage=1;loadLocalPage()};$('prevPage').onclick=()=>{currentPage=Math.max(1,currentPage-1);loadLocalPage()};$('nextPage').onclick=()=>{currentPage++;loadLocalPage()};$('lastPage').onclick=()=>{currentPage=Math.max(1,Math.ceil(filteredCount/effectivePageSize));loadLocalPage()};document.querySelectorAll('[data-close]').forEach(x=>x.onclick=()=>closeModal(x.dataset.close));document.querySelectorAll('.modal').forEach(m=>m.onclick=e=>{if(e.target===m)closeModal(m.id)});$('copyJson').onclick=async()=>{await navigator.clipboard.writeText(JSON.stringify(currentRaw,null,2));$('copyJson').textContent='Скопировано';setTimeout(()=>$('copyJson').textContent='Копировать JSON',900)};document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{const key=th.dataset.sort;if(sortState.key===key)sortState.dir=sortState.dir==='asc'?'desc':'asc';else{sortState.key=key;sortState.dir='asc'}applyClientFilters()});
+$('stopSearchBtn').onclick=stopSearch;$('detailsModal').addEventListener('click',async e=>{const target=e.target.closest('[data-copy-index]');if(!target)return;const i=Number(target.dataset.copyIndex),ok=await copyText(currentDetailValues[i]??'');if(ok){target.classList.add('copied');showCopyToast();setTimeout(()=>target.classList.remove('copied'),850)}else{showCopyToast('Не удалось скопировать')}});$('openDetailTab').onclick=openCurrentDetailInNewTab;$('apiAdvancedBtn').onclick=()=>toggleAdvanced('apiAdvanced','apiAdvancedBtn');$('resultAdvancedBtn').onclick=()=>toggleAdvanced('resultAdvanced','resultAdvancedBtn');$('searchBtn').onclick=doSearch;$('applyResultBtn').onclick=applyClientFilters;$('retryBtn').onclick=retryFailed;$('catalogRetryBtn').onclick=()=>{$('qRefresh').checked=true;doSearch()};$('failedDetailsBtn').onclick=showFailures;$('csvBtn').onclick=downloadCSV;$('jsonBtn').onclick=downloadJSON;$('apiCoreTypes').onclick=()=>setChecks('.apiDocType','core');$('apiAllTypes').onclick=()=>setChecks('.apiDocType','all');$('apiNoTypes').onclick=()=>setChecks('.apiDocType','none');$('resultCoreTypes').onclick=()=>{setChecks('.resultDocType','core');applyClientFilters()};$('resultAllTypes').onclick=()=>{document.querySelectorAll('.resultDocType').forEach(x=>x.checked=true);applyClientFilters()};$('resultNoTypes').onclick=()=>{document.querySelectorAll('.resultDocType').forEach(x=>x.checked=false);applyClientFilters()};$('resetResultFilters').onclick=resetLocal;$('pageSize').onchange=()=>{currentPage=1;loadLocalPage()};$('firstPage').onclick=()=>{currentPage=1;loadLocalPage()};$('prevPage').onclick=()=>{currentPage=Math.max(1,currentPage-1);loadLocalPage()};$('nextPage').onclick=()=>{currentPage++;loadLocalPage()};$('lastPage').onclick=()=>{currentPage=Math.max(1,Math.ceil(filteredCount/effectivePageSize));loadLocalPage()};document.querySelectorAll('[data-close]').forEach(x=>x.onclick=()=>closeModal(x.dataset.close));document.querySelectorAll('.modal').forEach(m=>m.onclick=e=>{if(e.target===m)closeModal(m.id)});$('copyJson').onclick=async()=>{await navigator.clipboard.writeText(JSON.stringify(currentRaw,null,2));$('copyJson').textContent='Скопировано';setTimeout(()=>$('copyJson').textContent='Копировать JSON',900)};document.querySelectorAll('th[data-sort]').forEach(th=>th.onclick=()=>{const key=th.dataset.sort;if(sortState.key===key)sortState.dir=sortState.dir==='asc'?'desc':'asc';else{sortState.key=key;sortState.dir='asc'}updateSortA11y();applyClientFilters()});
 ['timeFrom','timeTo','qRnm','qKkt','qFn','qInternal','qRetail','qAddress','qShift'].forEach(id=>$(id).addEventListener('input',updateApiSummary));document.querySelectorAll('.apiDocType,.apiStatus').forEach(x=>x.addEventListener('change',updateApiSummary));['rDateFrom','rDateTo','rTimeFrom','rTimeTo'].forEach(id=>$(id).addEventListener('change',applyClientFilters));
 $('toggleApiKey').onclick=()=>{const input=$('newApiKey'),btn=$('toggleApiKey'),show=input.type==='password';input.type=show?'text':'password';btn.classList.toggle('visible',show);btn.setAttribute('aria-pressed',show?'true':'false')};
-$('apiKeyBtn').onclick=()=>{$('keyModal').classList.add('show');loadKeys(false)};$('addApiKeyBtn').onclick=addApiKey;$('newApiKey').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addApiKey()}});$('keyList').addEventListener('click',e=>{const s=e.target.closest('.key-select'),d=e.target.closest('.key-delete'),r=e.target.closest('.key-reveal');if(s)selectKey(s.dataset.id);if(d)deleteKey(d.dataset.id);if(r)toggleRevealKey(r.dataset.id)});loadKeys(true);
+$('apiKeyBtn').onclick=()=>{showModal('keyModal');loadKeys(false)};$('addApiKeyBtn').onclick=addApiKey;$('newApiKey').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();addApiKey()}});$('keyList').addEventListener('click',e=>{const s=e.target.closest('.key-select'),d=e.target.closest('.key-delete'),r=e.target.closest('.key-reveal');if(s)selectKey(s.dataset.id);if(d)deleteKey(d.dataset.id);if(r)toggleRevealKey(r.dataset.id)});loadKeys(true);
 updateApiSummary();render();updateStats();restoreSession();checkVersion();
 const settingsParams=new URLSearchParams(location.search),requestedLoadSettings=settingsParams.get('load-settings'),requestedSettings=settingsParams.get('settings');
 if(requestedLoadSettings!==null||requestedSettings!==null)openLoadSettings(requestedLoadSettings||'all').then(()=>{if(requestedSettings==='history')$('settingsHistory').scrollIntoView({block:'start'})});
@@ -4695,3 +4996,12 @@ if(requestedLoadSettings!==null||requestedSettings!==null)openLoadSettings(reque
 </html>
 
 """.replace("__RECEIPT_FIELD_LABELS__", json.dumps(RECEIPT_FIELD_LABELS, ensure_ascii=False)).replace("__ZERO_HIDDEN_FIELDS__", json.dumps(sorted(ZERO_HIDDEN_RECEIPT_FIELDS)))
+
+_LOCAL_HTML = HTML.replace("__LOCAL_API_TOKEN__", LOCAL_API_TOKEN).replace("__APP_VERSION__", VERSION)
+_SCRIPT_TEXT = _LOCAL_HTML.split("<script>", 1)[1].split("</script>", 1)[0]
+_SCRIPT_HASH = base64.b64encode(hashlib.sha256(_SCRIPT_TEXT.encode("utf-8")).digest()).decode("ascii")
+LOCAL_PAGE = HTMLResponse(_LOCAL_HTML, headers={
+    "Content-Security-Policy": "default-src 'none'; script-src 'sha256-" + _SCRIPT_HASH +
+    "'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+    "frame-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+})
